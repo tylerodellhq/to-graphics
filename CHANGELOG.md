@@ -1,5 +1,8 @@
 # TO Graphics changes
 
+## 1.1.6
+- Pop-ups really are dark all the way down now, with their buttons along the bottom (1.1.4 left a grey strip and a gap).
+
 ## 1.1.5
 - Settings opens by clicking Tyler Odell Graphics at the top. The gear button is gone.
 
