@@ -579,7 +579,7 @@ async function openSettings() {
   if (r === "redoAll") previews(keys().filter((k) => visible(lib.items[k])), true);
   if (r === "update") installUpdate();
 }
-$("setBtn").addEventListener("click", openSettings);
+$("logoBtn").addEventListener("click", openSettings);
 $("sCaps").addEventListener("click", () => { prefs().showCaptions = !prefs().showCaptions; sw($("sCaps"), prefs().showCaptions); L.save(); render(); });
 $("sHidden").addEventListener("click", () => { prefs().showHidden = !prefs().showHidden; sw($("sHidden"), prefs().showHidden); L.save(); render(); });
 $("sNewClient").addEventListener("click", () => $("setDlg").close("newClient"));
