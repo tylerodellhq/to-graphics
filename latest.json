@@ -1,5 +1,5 @@
 {
-  "version": "1.1.3",
+  "version": "1.1.4",
   "url": "https://raw.githubusercontent.com/tylerodellhq/to-graphics/main/TOGraphics.ccx",
-  "notes": "Simpler button names: Add and Update."
+  "notes": "Pop-ups are dark all the way down, no grey strip under short ones."
 }
