@@ -19,11 +19,14 @@ const thumbCache = new Map();   // key -> { v, url }
 // Roomy fixed sizes with the content scrolling inside, so nothing is ever clipped. The window's
 // own close button closes it (no Done buttons); the title bar just says the panel's name.
 function showDlg(id, w, h) {
+  // Seen in Premiere 27: the window keeps the size it first opened at (asking 230 still gave 250),
+  // the <dialog> element only paints as tall as its content or CSS height (grey showed under it),
+  // and it adds ~36px padding all round. Never shrink a dialog's size once shipped. So the
+  // element is sized to the whole window, and .dlg fills what's left with the buttons pinned to
+  // the bottom, so a short dialog reads as a normal dialog instead of a gap.
   const d = $(id), inner = d.querySelector(".dlg");
-  if (inner) { inner.style.maxHeight = (h - 70) + "px"; inner.style.overflowY = "auto"; }
-  // The dialog element only paints as tall as its content, so on short dialogs the host's grey
-  // showed under it. Size the element to the whole window so Night fills it (any overhang is clipped).
-  d.style.width = w + "px"; d.style.height = h + "px";
+  d.style.width = w + "px"; d.style.height = h + "px"; d.style.overflow = "hidden";
+  if (inner) { inner.style.height = (h - 72) + "px"; inner.style.maxHeight = ""; inner.style.overflowY = "auto"; }
   return d.uxpShowModal({ title: "TO Graphics", resize: "none", size: { width: w, height: h } });
 }
 
@@ -409,7 +412,7 @@ async function askClash(existingKey, name) {
   const it = lib.items[existingKey] || {};
   $("clashText").textContent = `"${it.name || name}" is already in your templates. Replace it with this new version (it keeps its client and type), or keep both?`;
   let r = null;
-  try { r = await showDlg("clashDlg", 440, 230); } catch (e) {}
+  try { r = await showDlg("clashDlg", 440, 250); } catch (e) {}
   return r;
 }
 $("clashReplace").addEventListener("click", () => $("clashDlg").close("replace"));
