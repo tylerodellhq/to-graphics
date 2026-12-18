@@ -21,6 +21,9 @@ const thumbCache = new Map();   // key -> { v, url }
 function showDlg(id, w, h) {
   const d = $(id), inner = d.querySelector(".dlg");
   if (inner) { inner.style.maxHeight = (h - 70) + "px"; inner.style.overflowY = "auto"; }
+  // The dialog element only paints as tall as its content, so on short dialogs the host's grey
+  // showed under it. Size the element to the whole window so Night fills it (any overhang is clipped).
+  d.style.width = w + "px"; d.style.height = h + "px";
   return d.uxpShowModal({ title: "TO Graphics", resize: "none", size: { width: w, height: h } });
 }
 
@@ -406,7 +409,7 @@ async function askClash(existingKey, name) {
   const it = lib.items[existingKey] || {};
   $("clashText").textContent = `"${it.name || name}" is already in your templates. Replace it with this new version (it keeps its client and type), or keep both?`;
   let r = null;
-  try { r = await showDlg("clashDlg", 440, 250); } catch (e) {}
+  try { r = await showDlg("clashDlg", 440, 230); } catch (e) {}
   return r;
 }
 $("clashReplace").addEventListener("click", () => $("clashDlg").close("replace"));

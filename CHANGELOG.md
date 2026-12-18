@@ -1,5 +1,8 @@
 # TO Graphics changes
 
+## 1.1.4
+- Pop-ups are dark all the way down: no more grey strip under short ones like "Already in your templates".
+
 ## 1.1.3
 - Buttons renamed to just Add and Update.
 
