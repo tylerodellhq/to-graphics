@@ -18,7 +18,9 @@
 
     /* header: name + Wasabi pill, like the logo */
     .head { display: flex; align-items: center; flex: 0 0 auto; margin-bottom: 12px; }
-    .logo { display: flex; align-items: center; flex: 1 1 auto; min-width: 0; }
+    .logo { display: flex; align-items: center; flex: 0 1 auto; min-width: 0; cursor: pointer; }
+    .logo:hover .tag { background: #f2f78a; }
+    .headGap { flex: 1 1 auto; }
     .logo .nm { font-size: 17px; margin-right: 6px; }
     .logo .tag { padding: 1px 9px 2px; border-radius: 10px; background: var(--wasabi); color: var(--night); font-size: 13px; }
     .iconbtn { flex: 0 0 auto; padding: 5px; margin-left: 2px; cursor: pointer; opacity: 0.6; }
@@ -132,9 +134,8 @@
 </head>
 <body data-update-url="https://raw.githubusercontent.com/tylerodellhq/to-graphics/main/latest.json" data-news-url="https://github.com/tylerodellhq/to-graphics/blob/main/CHANGELOG.md">
   <div class="head">
-    <div class="logo"><span class="nm disp">Tyler Odell</span><span class="tag disp">Graphics</span></div>
+    <div id="logoBtn" class="logo" title="Settings"><span class="nm disp">Tyler Odell</span><span class="tag disp">Graphics</span></div><div class="headGap"></div>
     <div id="addBtn" class="ghostpill" title="Add .mogrt files to your templates"><img src="icons/plus.png" width="10" height="10" alt="" /><span>Add</span></div>
-    <div id="setBtn" class="iconbtn" title="Settings"><img src="icons/settings.png" width="16" height="16" alt="Settings" /></div>
   </div>
 
   <div id="updateBar" class="bar"><span id="updateText" class="txt"></span><div id="updateBtn" class="btn small">Update</div></div>

@@ -1,5 +1,8 @@
 # TO Graphics changes
 
+## 1.1.5
+- Settings opens by clicking Tyler Odell Graphics at the top. The gear button is gone.
+
 ## 1.1.4
 - Pop-ups are dark all the way down: no more grey strip under short ones like "Already in your templates".
 
