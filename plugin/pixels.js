@@ -52,6 +52,7 @@
     if (!img) return null;
     const { w, h, bpp, px } = img;
     let red = 0, n = 0, edges = 0, lit = 0;
+    const rows = new Uint32Array(h), cols = new Uint32Array(w);
     for (let y = 0; y < h; y += 2) {
       for (let x = 0; x < w; x += 2) {
         const i = (y * w + x) * bpp;
@@ -60,15 +61,37 @@
         n++;
         if (r > 110 && r > g * 1.8 && r > b * 1.8) red++;
         const l = 0.3 * r + 0.59 * g + 0.11 * b;
-        if (l > 24) lit++;
+        if (l > 24) { lit++; rows[y]++; cols[x]++; }
         if (x + 2 < w) {
           const j = i + 2 * bpp, al2 = bpp === 4 ? px[j + 3] / 255 : 1;
           edges += Math.abs(l - (0.3 * px[j] + 0.59 * px[j + 1] + 0.11 * px[j + 2]) * al2);
         }
       }
     }
-    return { offline: red / n > 0.3, blank: lit / n < 0.003, score: edges / n + 40 * (lit / n) };
+    return { offline: red / n > 0.3, blank: lit / n < 0.003, score: edges / n + 40 * (lit / n), crop: cropOf(rows, cols, w, h) };
   }
 
-  window.TOPixels = { analyse };
+  // Where the graphic sits in the frame, as fractions { x, y, w, h } with a little air around it,
+  // or null when it fills most of the frame (or there's nothing to see).
+  function cropOf(rows, cols, w, h) {
+    const span = (a) => { let lo = -1, hi = -1; for (let i = 0; i < a.length; i += 2) if (a[i] > 1) { if (lo < 0) lo = i; hi = i + 2; } return [lo, hi]; };
+    const [y0, y1] = span(rows), [x0, x1] = span(cols);
+    if (x0 < 0 || y0 < 0) return null;
+    const pad = Math.max(6, Math.max(x1 - x0, y1 - y0) * 0.1);
+    let cw = Math.min(w, x1 - x0 + pad * 2), ch = Math.min(h, y1 - y0 + pad * 2);
+    // No closer than this, or small graphics go soft.
+    cw = Math.max(cw, w * 0.3); ch = Math.max(ch, h * 0.12);
+    if (cw > w * 0.8 && ch > h * 0.8) return null;
+    const at = (mid, size, max) => Math.max(0, Math.min(max - size, mid - size / 2));
+    const f = (v) => Math.round(v * 1e4) / 1e4;
+    return { x: f(at((x0 + x1) / 2, cw, w) / w), y: f(at((y0 + y1) / 2, ch, h) / h), w: f(cw / w), h: f(ch / h) };
+  }
+
+  // A PNG that has finished being written ends with its IEND block.
+  function complete(buf) {
+    const a = new Uint8Array(buf), n = a.length;
+    return n > 45 && a[n - 8] === 73 && a[n - 7] === 69 && a[n - 6] === 78 && a[n - 5] === 68;
+  }
+
+  window.TOPixels = { analyse, complete };
 })();

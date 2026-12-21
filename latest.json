@@ -1,5 +1,5 @@
 {
-  "version": "1.1.6",
+  "version": "1.2.0",
   "url": "https://raw.githubusercontent.com/tylerodellhq/to-graphics/main/TOGraphics.ccx",
-  "notes": "Pop-ups dark all the way down, buttons along the bottom."
+  "notes": "Safer Add and Update, zoomed-in previews, choose several at once, and it opens on the client you're working on."
 }
