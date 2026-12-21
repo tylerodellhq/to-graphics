@@ -8,7 +8,7 @@
     @font-face { font-family: "TO Grit"; src: url("fonts/to-grit.woff2") format("woff2"); font-weight: 800; }
     @font-face { font-family: "Archivo"; src: url("fonts/archivo-latin.woff2") format("woff2"); font-weight: 100 900; }
     :root { --night: #0E0D0C; --raise: #181614; --raise2: #22201d; --line: rgba(239,233,220,0.10); --line2: rgba(239,233,220,0.22);
-      --bone: #EFE9DC; --dim: rgba(239,233,220,0.56); --faint: rgba(239,233,220,0.36); --wasabi: #E9F056; --sky: #8FCAFF; --err: #FF7A6B; }
+      --bone: #EFE9DC; --dim: rgba(239,233,220,0.66); --faint: rgba(239,233,220,0.54); --wasabi: #E9F056; --sky: #8FCAFF; --err: #FF7A6B; }
     html, body { height: 100%; }
     body { margin: 0; padding: 12px 14px 10px; box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden;
       background: var(--night); color: var(--bone); font-size: 12px; font-family: "Archivo", var(--uxp-host-font-family, sans-serif); }
@@ -21,7 +21,8 @@
     .logo { display: flex; align-items: center; flex: 0 1 auto; min-width: 0; cursor: pointer; }
     .logo:hover .tag { background: #f2f78a; }
     .headGap { flex: 1 1 auto; }
-    .logo .nm { font-size: 17px; margin-right: 6px; }
+    .logo .nm { font-size: 17px; margin-right: 6px; white-space: nowrap; }
+    body.narrow .logo .nm { display: none; }
     .logo .tag { padding: 1px 9px 2px; border-radius: 10px; background: var(--wasabi); color: var(--night); font-size: 13px; }
     .iconbtn { flex: 0 0 auto; padding: 5px; margin-left: 2px; cursor: pointer; opacity: 0.6; }
     .iconbtn:hover { opacity: 1; }
@@ -52,7 +53,7 @@
     #search { flex: 1 1 auto; min-width: 0; margin-right: 6px; }
     #typeSel { flex: 0 0 auto; width: 130px; }
     .seg { display: flex; flex: 0 0 auto; border: 1px solid var(--line2); border-radius: 11px; padding: 1px; }
-    .seg div { padding: 2px 9px; border-radius: 9px; font-size: 10px; font-weight: 700; cursor: pointer; color: var(--dim); }
+    .seg div { padding: 2px 9px; border-radius: 9px; font-size: 11px; font-weight: 700; cursor: pointer; color: var(--dim); }
     .seg div.on { background: var(--bone); color: var(--night); }
 
     /* clients: wrap, never scroll or clip */
@@ -62,14 +63,14 @@
     .chip:hover { border-color: var(--bone); }
     .chip .n { font-weight: 400; color: var(--faint); margin-left: 5px; }
     .chip.on { background: var(--wasabi); border-color: var(--wasabi); color: var(--night); }
-    .chip.on .n { color: rgba(14,13,12,0.55); }
+    .chip.on .n { color: rgba(14,13,12,0.72); }
 
     /* grid */
     #grid { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-wrap: wrap; align-content: flex-start; padding-top: 2px; border-top: 1px solid var(--line); }
     .group { width: 100%; font-size: 15px; margin: 12px 0 8px 2px; display: flex; align-items: baseline; }
     .group .n { font-family: "Archivo", sans-serif; font-weight: 400; font-size: 11px; color: var(--faint); margin-left: 6px; letter-spacing: 0; }
-    .tile { position: relative; margin: 0 8px 12px 0; border-radius: 10px; padding: 6px 6px 8px; box-sizing: border-box;
-      border: 1px solid transparent; cursor: pointer; display: flex; flex-direction: column; }
+    .tile { position: relative; margin: 0 6px 8px 0; border-radius: 10px; padding: 5px 5px 6px; box-sizing: border-box; flex: 0 0 auto;
+      border: 1px solid transparent; cursor: pointer; display: flex; flex-direction: column; overflow: hidden; }
     .tile:hover { background: var(--raise); }
     .tile.sel { background: var(--raise); border-color: var(--wasabi); }
     .tile.hid { opacity: 0.4; }
@@ -77,10 +78,10 @@
     .slot { display: flex; align-items: flex-end; justify-content: center; }
     .frame { border-radius: 4px; background: #000; border: 1px solid var(--line); overflow: hidden; position: relative; box-sizing: content-box; }
     .frame img { display: block; }
-    .ph { display: flex; align-items: center; justify-content: center; color: var(--faint); font-size: 9px; text-align: center; }
-    .tname { margin-top: 7px; font-size: 11.5px; font-weight: 700; line-height: 1.3; }
-    .tmeta { font-size: 10.5px; color: var(--dim); margin-top: 2px; }
-    .badge { position: absolute; left: 4px; bottom: 4px; padding: 0 6px; border-radius: 7px; font-size: 9px; font-weight: 700; line-height: 15px; }
+    .ph { display: flex; align-items: center; justify-content: center; color: var(--faint); font-size: 10.5px; text-align: center; }
+    .tname { margin-top: 6px; font-size: 11.5px; font-weight: 700; line-height: 1.3; }
+    .tmeta { font-size: 11px; color: var(--dim); margin-top: 2px; }
+    .badge { position: absolute; left: 4px; bottom: 4px; padding: 0 6px; border-radius: 7px; font-size: 10px; font-weight: 700; line-height: 15px; }
     .badge.new { background: var(--wasabi); color: var(--night); }
     .badge.upd { background: var(--sky); color: var(--night); }
     .star { position: absolute; top: 4px; right: 4px; padding: 2px; opacity: 0; }
@@ -101,11 +102,24 @@
     .dBtns .btn { margin-right: 6px; }
     .dBtns .grow { flex: 1 1 auto; }
 
+    #dPic { flex: 0 0 auto; margin-right: 10px; border-radius: 4px; background: #000; }
+    #dHide, #dAll { display: none; }
+    #detail.many #dHide, #detail.many #dAll { display: block; }
+    #detail.many #dAdd, #detail.many #dUses, #detail.many #dMore { display: none; }
+    /* very short panels: the grid keeps the room, and a chosen template is one compact strip */
+    body.short { padding-top: 8px; padding-bottom: 6px; }
+    body.short .head, body.short .tools { margin-bottom: 6px; }
+    body.short #detail { padding-top: 6px; }
+    body.short #detail .dMeta, body.short #detail .dRow, body.short #detail #dPic { display: none; }
+    body.short #detail.many .dRow { display: flex; margin-top: 5px; }
+    body.short #detail .dBtns { margin-top: 5px; }
+    body.short.choosing #clients, body.short.choosing .foot { display: none; }
+
     /* footer */
     .foot { flex: 0 0 auto; padding-top: 7px; display: flex; align-items: center; font-size: 11px; min-height: 16px; }
     #status { flex: 1 1 auto; min-width: 0; margin-right: 8px; }
     #status.err { color: var(--err); }
-    #status.ok { color: var(--bone); }
+    #status.ok, #status.note { color: var(--bone); }
     #count { flex: 0 0 auto; color: var(--faint); }
 
     /* dialogs */
@@ -117,7 +131,7 @@
     .dlgBtns .btn { margin-left: 8px; }
     .sec { display: flex; flex-direction: column; padding: 11px 0; border-top: 1px solid var(--line); }
     .sec.first { border-top: none; padding-top: 2px; }
-    .secTitle { font-size: 10px; font-weight: 700; letter-spacing: 1px; margin-bottom: 7px; color: var(--faint); }
+    .secTitle { font-size: 11px; font-weight: 700; letter-spacing: 1px; margin-bottom: 7px; color: var(--faint); }
     .secRow { display: flex; align-items: center; justify-content: space-between; padding: 4px 0; }
     .secRow .grow { flex: 1 1 auto; min-width: 0; margin-right: 10px; line-height: 1.35; white-space: normal; }
     .dlg { padding-right: 6px; }
@@ -125,7 +139,7 @@
     .sw .k { position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 6px; background: var(--bone); }
     .sw.on { background: var(--wasabi); }
     .sw.on .k { left: 16px; background: var(--night); }
-    .path { font-size: 10px; color: var(--dim); word-break: break-all; }
+    .path { font-size: 11px; color: var(--dim); word-break: break-all; }
     .about { padding: 10px 12px; border-radius: 9px; background: var(--raise); display: flex; flex-direction: column; }
     .about .row1 { display: flex; align-items: center; justify-content: space-between; }
     #aboutUpd { margin-top: 4px; color: var(--dim); }
@@ -135,7 +149,7 @@
 <body data-update-url="https://raw.githubusercontent.com/tylerodellhq/to-graphics/main/latest.json" data-news-url="https://github.com/tylerodellhq/to-graphics/blob/main/CHANGELOG.md">
   <div class="head">
     <div id="logoBtn" class="logo" title="Settings"><span class="nm disp">Tyler Odell</span><span class="tag disp">Graphics</span></div><div class="headGap"></div>
-    <div id="addBtn" class="ghostpill" title="Add .mogrt files to your templates"><img src="icons/plus.png" width="10" height="10" alt="" /><span>Add</span></div>
+    <div id="addBtn" class="ghostpill" title="Add .mogrt files to your templates"><img src="icons/plus.png" width="10" height="10" alt="" /><span>Import</span></div>
   </div>
 
   <div id="updateBar" class="bar"><span id="updateText" class="txt"></span><div id="updateBtn" class="btn small">Update</div></div>
@@ -151,6 +165,7 @@
 
   <div id="detail">
     <div class="dTop">
+      <img id="dPic" alt="" style="display:none" />
       <div style="flex:1 1 auto;min-width:0">
         <div id="dName" class="dName disp"></div>
         <div id="dMeta" class="dMeta"></div>
@@ -161,7 +176,9 @@
     <div class="dBtns">
       <div id="dAdd" class="btn" title="Add at the playhead (or double-click the template)">Add</div>
       <div id="dUses" class="btn ghost small" title="Swap the latest version into this project">Update</div>
+      <div id="dHide" class="btn ghost small">Hide</div>
       <div class="grow"></div>
+      <div id="dAll" class="linkbtn">Choose all shown</div>
       <div id="dMore" class="linkbtn" title="Rename, preview, new version">More</div>
     </div>
   </div>
@@ -227,7 +244,7 @@
       <div id="usesTitle" class="dlgTitle"></div>
       <div id="usesText" class="dlgBody"></div>
       <div id="usesList" class="useList"></div>
-      <div class="dlgBody" style="margin-top:6px">Each one is swapped for the new version in the same place and length, with its text and settings copied across. You can undo in Premiere.</div>
+      <div class="dlgBody" style="margin-top:6px">Each one is swapped for the new version in the same place and length, with its text, settings and effects copied across. Transitions on them need adding again. Undo in Premiere takes a few presses per copy.</div>
       <div class="dlgBtns"><div id="usesNo" class="btn ghost">Not now</div><div id="usesYes" class="btn">Update them</div></div>
     </div>
   </dialog>
@@ -249,6 +266,7 @@
         <div class="secTitle">SHOW</div>
         <div class="secRow"><span class="grow">Caption templates (Captioneer)</span><div id="sCaps" class="sw"><div class="k"></div></div></div>
         <div class="secRow"><span class="grow">Hidden templates</span><div id="sHidden" class="sw"><div class="k"></div></div></div>
+        <div class="secRow"><span class="grow">Zoom previews in on the graphic</span><div id="sZoom" class="sw"><div class="k"></div></div></div>
         <div class="secRow"><span class="grow">Preview size</span><div id="sizeSeg" class="seg"><div data-s="s">Small</div><div data-s="m">Medium</div><div data-s="l">Large</div></div></div>
       </div>
       <div class="sec">

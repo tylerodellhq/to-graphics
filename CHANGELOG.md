@@ -1,5 +1,25 @@
 # TO Graphics changes
 
+## 1.2.0
+Safety:
+- Add never lands on another clip: it checks the template's whole length, picks a clear track, and says so if there isn't one.
+- Previews only tidy up after themselves, so anything imported while they render stays in the project. Add and Update wait until they're done, and there's a Stop button.
+- Clients, favourites and types survive a bad read, are backed up daily, and come back if a template's file disappears and returns.
+- Update puts the new version in before the old one goes, copies text the way current Premiere needs, and carries added effects over. It says what it couldn't copy.
+- Renaming can't overwrite another template, and Update still finds copies made under the old name. "Choose new version" keeps the name.
+- Closing "Already in your templates" means Skip. Each template has its own preview file.
+
+Faster to use:
+- Previews zoom in on the graphic (Settings to turn it off); the whole frame shows when you choose one. Hover flicks through three frames once a preview has been remade.
+- Cmd-click or Shift-click to choose several and move them to a client, set a type or hide them.
+- Opens on the client in the project's name, or the last one used. Recently used row at the top.
+- Search with the keyboard: up/down to choose, Enter to add, Esc to clear.
+- Nothing renders or pops up on its own: new versions and missing previews wait in a bar.
+- The top button is now Import, so it isn't confused with Add. Fainter text is easier to read, and very small panels keep room for the templates.
+
+Faster to run:
+- Shows straight away on opening, keeps previews loaded, checks the folder less often when nothing is changing, and asks Premiere far fewer questions.
+
 ## 1.1.6
 - Pop-ups really are dark all the way down now, with their buttons along the bottom (1.1.4 left a grey strip and a gap).
 

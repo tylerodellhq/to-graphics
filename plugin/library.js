@@ -122,27 +122,64 @@
   }
 
   // ---------- the library ----------
-  const lib = { clients: [], items: {}, prefs: {} };
-  let saveTimer = null;
+  // gone: what the panel knew about templates whose file has disappeared, kept for a month so a
+  // file that comes back (After Effects replacing it, a restore) keeps its client and favourite.
+  const lib = { clients: [], items: {}, prefs: {}, gone: {} };
+  const SPARE_FILE = "library.latest.json", BACKUPS = 5, GONE_KEEP = 30 * 864e5;
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  let saveTimer = null, loaded = false, saving = Promise.resolve();
+  const asText = () => JSON.stringify({ v: 1, clients: lib.clients, items: lib.items, prefs: lib.prefs, gone: lib.gone }, null, 1);
+
+  // Reads library.json. If it's there but can't be read, the spare copy and then the daily backups
+  // are tried. If none work this throws, and nothing is saved, so a bad read never wipes anything.
   async function load() {
+    const folder = await dataFolder();
+    const files = await folder.getEntries();   // throws if the folder can't be read: not a first run
+    const named = (n) => files.find((f) => f.name === n);
+    const backups = [];
+    for (const f of files) if (/^library\.backup-\d+\.json$/.test(f.name)) backups.push({ f, at: (await stamp(f)).mtime });
+    backups.sort((x, y) => y.at - x.at);
+    const tries = [named(LIB_FILE), named(SPARE_FILE), ...backups.map((x) => x.f)].filter(Boolean);
+    if (!tries.length) { loaded = true; return; }   // a real first run
+    for (const f of tries) {
+      for (let i = 0; i < 3; i++) {
+        try {
+          const text = await f.read(), j = JSON.parse(text);
+          if (!j || typeof j !== "object" || !j.items || typeof j.items !== "object") throw new Error("not a library");
+          lib.clients = Array.isArray(j.clients) ? j.clients : [];
+          lib.items = j.items;
+          lib.prefs = j.prefs && typeof j.prefs === "object" ? j.prefs : {};
+          lib.gone = j.gone && typeof j.gone === "object" ? j.gone : {};
+          loaded = true;
+          await backUp(folder, text);
+          return;
+        } catch (e) { await wait(150); }
+      }
+    }
+    throw new Error("Couldn't read your saved clients and favourites. Nothing has been changed.");
+  }
+  // One backup per day of use, going round five slots.
+  async function backUp(folder, text) {
     try {
-      const f = await (await dataFolder()).getEntry(LIB_FILE);
-      const j = JSON.parse(await f.read());
-      lib.clients = Array.isArray(j.clients) ? j.clients : [];
-      lib.items = j.items && typeof j.items === "object" ? j.items : {};
-      lib.prefs = j.prefs && typeof j.prefs === "object" ? j.prefs : {};
-    } catch (e) { /* first run */ }
+      const f = await folder.createFile(`library.backup-${Math.floor(Date.now() / 864e5) % BACKUPS}.json`, { overwrite: true });
+      await f.write(text);
+    } catch (e) { console.log("TO Graphics: couldn't back up library", e); }
   }
   function save() {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(saveNow, 400);
   }
-  async function saveNow() {
+  // The spare is written first, so there is always one complete copy if a write is cut short.
+  function saveNow() {
     clearTimeout(saveTimer);
-    try {
-      const f = await (await dataFolder()).createFile(LIB_FILE, { overwrite: true });
-      await f.write(JSON.stringify({ v: 1, clients: lib.clients, items: lib.items, prefs: lib.prefs }, null, 1));
-    } catch (e) { console.log("TO Graphics: couldn't save library", e); }
+    if (!loaded) return saving;
+    saving = saving.then(async () => {
+      try {
+        const folder = await dataFolder(), text = asText();
+        for (const n of [SPARE_FILE, LIB_FILE]) await (await folder.createFile(n, { overwrite: true })).write(text);
+      } catch (e) { console.log("TO Graphics: couldn't save library", e); }
+    });
+    return saving;
   }
 
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -166,9 +203,8 @@
 
   // Every .mogrt under the templates folder (subfolders too), skipping our own data folder.
   async function listFiles(folder, rel, out) {
-    let entries = [];
-    try { entries = await folder.getEntries(); } catch (e) { return out; }
-    for (const e of entries) {
+    // An unreadable folder throws, so its templates are never mistaken for deleted ones.
+    for (const e of await folder.getEntries()) {
       if (e.name === DATA_DIR || e.name.startsWith(".")) continue;
       const r = rel ? rel + "/" + e.name : e.name;
       if (e.isFolder) await listFiles(e, r, out);
@@ -182,22 +218,30 @@
 
   // Scan the folder. Returns what changed since last time: { added: [key], updated: [key], removed: [key] }.
   const entries = new Map();   // key -> file entry
+  const missing = new Map();   // key -> when its file was first not there
+  const MISSING_FOR = 12000;   // After Effects takes a moment to replace a file: don't forget it straight away
   let scanning = false;
   async function scan() {
-    if (scanning) return { added: [], updated: [], removed: [] };
+    if (scanning || !loaded) return { added: [], updated: [], removed: [] };
     scanning = true;
     const added = [], updated = [], removed = [];
+    let learnt = false;
     try {
-      const folder = await templatesFolder();
-      const files = await listFiles(folder, "", []);
+      const files = await listFiles(await templatesFolder(), "", []);
       const seen = new Set();
-      for (const { rel, entry } of files) {
+      const stamps = [];
+      for (let i = 0; i < files.length; i += 12) stamps.push(...await Promise.all(files.slice(i, i + 12).map((f) => stamp(f.entry))));
+      for (let i = 0; i < files.length; i++) {
+        const { rel, entry } = files[i], st = stamps[i];
         seen.add(rel);
+        missing.delete(rel);
         entries.set(rel, entry);
-        const st = await stamp(entry);
+        if (!st.mtime) continue;   // couldn't be read this time
         let it = lib.items[rel];
         // Still being written (e.g. After Effects mid-export): look again next time.
-        if (st.mtime && Date.now() - st.mtime < 3000 && (!it || it.mtime !== st.mtime)) continue;
+        if (Date.now() - st.mtime < 3000 && (!it || it.mtime !== st.mtime)) continue;
+        const back = !it && lib.gone[rel];
+        if (back) { it = lib.items[rel] = back; delete it.goneAt; delete lib.gone[rel]; learnt = true; }
         const changed = !it || it.mtime !== st.mtime || it.size !== st.size;
         if (!changed) continue;
         let info = null;
@@ -209,6 +253,7 @@
         } else {
           it.updated = Date.now();
           it.thumbFor = 0;   // new version: its preview needs making again
+          addAlias(it, name);
           updated.push(rel);
         }
         Object.assign(it, st, {
@@ -220,15 +265,38 @@
         });
         if (info && info.captioneer && !it.types.includes("Captions")) it.types.unshift("Captions");
       }
-      for (const rel of Object.keys(lib.items)) {
-        if (!seen.has(rel)) { removed.push(rel); delete lib.items[rel]; entries.delete(rel); }
+      const lost = Object.keys(lib.items).filter((rel) => !seen.has(rel));
+      // Every template vanishing at once is a folder that isn't there right now, not a clear-out.
+      if (files.length || lost.length < 3) {
+        for (const rel of lost) {
+          if (!missing.has(rel)) { missing.set(rel, Date.now()); continue; }
+          if (Date.now() - missing.get(rel) < MISSING_FOR) continue;
+          removed.push(rel);
+          forget(rel);
+        }
       }
+      for (const [rel, it] of Object.entries(lib.gone)) if (Date.now() - (it.goneAt || 0) > GONE_KEEP) { delete lib.gone[rel]; await dropThumbs(it); learnt = true; }
       if (added.length) autoSort(added);
-      if (added.length || updated.length || removed.length) save();
+      if (added.length || updated.length || removed.length || learnt) save();
     } finally {
       scanning = false;
     }
     return { added, updated, removed };
+  }
+  function forget(rel) {
+    if (lib.items[rel]) lib.gone[rel] = Object.assign(lib.items[rel], { goneAt: Date.now() });
+    delete lib.items[rel]; entries.delete(rel); missing.delete(rel);
+  }
+  async function dropThumbs(it) {
+    for (const n of new Set([it.thumb, ...(it.frames || [])].filter(Boolean))) {
+      if (Object.values(lib.items).concat(Object.values(lib.gone)).some((x) => x !== it && (x.thumb === n || (x.frames || []).includes(n)))) continue;
+      try { await (await (await thumbsFolder()).getEntry(n)).delete(); } catch (e) {}
+    }
+  }
+  // Copies already in projects keep the name the template had when they were added.
+  function addAlias(it, newName) {
+    if (!it.name || it.name === newName) return;
+    it.aliases = [...new Set([...(it.aliases || []), it.name])].filter((n) => n !== newName).slice(-10);
   }
 
   // New templates get a client from their prefix. A prefix shared by 2+ templates with no
@@ -256,7 +324,7 @@
   // same template name is already there, `onClash(existingKey)` decides: "replace" | "keep" | null.
   async function addFile(file, onClash) {
     const folder = await templatesFolder();
-    const data = await file.read({ format: storage.formats.binary });
+    let data = await file.read({ format: storage.formats.binary });
     let info = null;
     try { info = readMogrt(data); } catch (e) {}
     const name = (info && info.name) || file.name.replace(/\.mogrt$/i, "");
@@ -269,12 +337,14 @@
       if (choice === "replace") {
         const e = entries.get(clash);
         if (e) {
-          await e.write(data, { format: storage.formats.binary });
+          await e.write(named(data, info, lib.items[clash].name), { format: storage.formats.binary });
           return { key: clash, replaced: true };
         }
         targetName = clash.replace(/^.*\//, "");
       } else {
         targetName = await freeName(folder, file.name);
+        // Its own name inside too, so Premiere and Update can tell the two apart.
+        data = named(data, info, targetName.replace(/\.mogrt$/i, ""));
       }
     }
     const out = await targetFolder.createFile(targetName, { overwrite: true });
@@ -289,15 +359,22 @@
     const out = await bin.createFile(Date.now() + " " + e.name, { overwrite: true });
     await out.write(data, { format: storage.formats.binary });
     await e.delete();
-    delete lib.items[key];
-    entries.delete(key);
+    forget(key);
     save();
   }
   async function replaceFile(key, file) {
     const e = entries.get(key);
     if (!e) throw new Error("That template's file has gone missing.");
     const data = await file.read({ format: storage.formats.binary });
-    await e.write(data, { format: storage.formats.binary });
+    let info = null;
+    try { info = readMogrt(data); } catch (err) {}
+    if (!info) throw new Error("That file isn't a Motion Graphics Template.");
+    await e.write(named(data, info, lib.items[key].name), { format: storage.formats.binary });
+  }
+  // A new version keeps the name the template already has here, so its copies in projects still match.
+  function named(data, info, name) {
+    if (!info || !name || info.name === name) return data;
+    try { return renameBytes(data, name); } catch (e) { return data; }
   }
   // Rename a template: the name inside the .mogrt (what Premiere shows) and the file name.
   // Everything else about it (client, types, preview) carries over.
@@ -313,7 +390,8 @@
       // Video/images are already compressed: store them as they are.
       out[n] = n === "definition.json" ? [fflate.strToU8(JSON.stringify(d)), { level: 6 }] : [data, { level: /\.(mp4|mov|png|jpe?g|gif|webm)$/i.test(n) ? 0 : 6 }];
     }
-    return fflate.zipSync(out).buffer;
+    const z = fflate.zipSync(out);
+    return z.buffer.slice(z.byteOffset, z.byteOffset + z.byteLength);
   }
   async function renameTemplate(key, newName) {
     newName = String(newName || "").trim();
@@ -324,22 +402,30 @@
     const fileName = safe + ".mogrt";
     const slash = key.lastIndexOf("/");
     const dirKey = slash >= 0 ? key.slice(0, slash + 1) : "";
-    const newKey = dirKey + fileName;
-    if (newKey.toLowerCase() !== key.toLowerCase() && lib.items[newKey]) throw new Error(`There's already a template called ${newName}.`);
-    const bytes = renameBytes(await e.read({ format: storage.formats.binary }), newName);
+    // Mac and Windows treat "Intro" and "intro" as the same file.
+    const sameFile = (dirKey + fileName).toLowerCase() === key.toLowerCase();
+    const newKey = sameFile ? key : dirKey + fileName;
+    const taken = () => new Error(`There's already a template called ${newName}.`);
+    if (!sameFile && Object.keys(lib.items).some((k) => k !== key && k.toLowerCase() === newKey.toLowerCase())) throw taken();
     let folder = await templatesFolder();
     for (const part of dirKey.split("/").filter(Boolean)) folder = await folder.getEntry(part);
-    let out;
-    if (newKey === key) { out = e; await e.write(bytes, { format: storage.formats.binary }); }
-    else {
-      out = await folder.createFile(fileName, { overwrite: true });
-      await out.write(bytes, { format: storage.formats.binary });
-      if (newKey.toLowerCase() !== key.toLowerCase()) { try { await e.delete(); } catch (err) {} }
+    if (!sameFile) {
+      let there = null;
+      try { there = await folder.getEntry(fileName); } catch (err) {}
+      if (there) throw taken();
     }
+    const bytes = renameBytes(await e.read({ format: storage.formats.binary }), newName);
+    let out = e;
+    if (!sameFile) out = await folder.createFile(fileName, { overwrite: false });
+    await out.write(bytes, { format: storage.formats.binary });
+    if (!sameFile) await e.delete();
     // Same entry, new key + name; stamp it now so the next scan doesn't treat it as a new version.
+    // An out-of-date preview stays marked as out of date.
+    const fresh = it.thumbFor === it.mtime;
     delete lib.items[key]; entries.delete(key);
-    Object.assign(it, await stamp(out), { name: newName, file: fileName, thumbFor: undefined });
-    it.thumbFor = it.mtime;
+    addAlias(it, newName);
+    Object.assign(it, await stamp(out), { name: newName, file: newKey.replace(/^.*\//, "") });
+    it.thumbFor = fresh ? it.mtime : 0;
     lib.items[newKey] = it; entries.set(newKey, out);
     save();
     return newKey;
@@ -370,7 +456,7 @@
   }
 
   window.TOLib = {
-    lib, load, save, saveNow, scan, entries, pathOf, templatesFolder, dataFolder, thumbsFolder, entryAt,
+    lib, load, save, saveNow, scan, entries, pathOf, templatesFolder, dataFolder, thumbsFolder, dropThumbs, uid, entryAt,
     addFile, replaceFile, removeFile, renameTemplate, addClient, renameClient, removeClient, clientById, prefixOf, TYPE_NAMES, shapeOf,
     get rootPath() { return rootPath; },
   };

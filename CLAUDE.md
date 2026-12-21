@@ -24,13 +24,17 @@ UXP, manifest v5, Premiere 25.6+, updates through Creative Cloud (.ccx).
 - Each .mogrt is unzipped with fflate (lib/) to read `definition.json`: name, frame size (shape), length,
   control names. Captioneer templates mention Captioneer in definition.json or project.aegraphic; they
   are hidden unless Settings > Show caption templates is on.
+- library.json is written with a spare copy (`library.latest.json`) and five daily backups. If it can't be read, nothing is saved
+  and the panel retries. A template missing from the folder for 12s moves to `gone` (kept 30 days) and is restored if the file returns.
+- Actions (`create*Action`) must be created inside `lockedAccess` (Premiere 26.3+): use `runTransaction`, whose build() runs in there.
+- Placing a template overwrites its track for its whole length: always go through `clearTrack`.
 - Previews: a scratch sequence ("TO Graphics previews (deleted automatically)") is sized to each template,
-  the template is inserted, `Exporter.exportSequenceFrame` renders frames at 50/75/30% and the largest JPEG
-  (busiest frame) is kept. Anything new in the project afterwards is removed.
+  the template is inserted, `Exporter.exportSequenceFrame` renders frames at 50/75/30%; the busiest is the preview and all
+  are kept for hover. `crop` is where the graphic sits in the frame. Only the scratch sequence and its own items are removed.
 - New version: when a template's file changes (AE export with the same name, Add with a clash, or
-  More > Choose new version), the preview is remade and the panel offers to swap it into the open
-  project: every timeline item named like the template (and sharing a control name) is removed, the new
-  one placed at the same start/track, trimmed to the same end, and its settings copied by component +
+  More > Choose new version), a bar offers to swap it into the open
+  project: for every timeline item named like the template or its old names (and sharing a control name), the new
+  one is placed at the same start/track before the old one goes, trimmed to the same end, and its settings copied by component +
   param display name. Keyframed settings are left at the new defaults.
 - Rename (More): rewrites capsuleName in definition.json + renames the file, and re-stamps it so it is not seen as a new version.
 - UXP has no drag and drop, so templates are added with Add (file picker) or straight from AE.

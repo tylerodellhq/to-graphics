@@ -18,12 +18,14 @@
   }
 
   function runTransaction(project, undoName, build) {
-    let ok = false;
+    // Since Premiere 26.3 actions must be created inside lockedAccess, so build() runs in there.
+    let ok = false, err = null;
     project.lockedAccess(() => {
       ok = project.executeTransaction((compound) => {
-        for (const action of build()) if (action) compound.addAction(action);
+        try { for (const action of build()) if (action) compound.addAction(action); } catch (e) { err = e; }
       }, undoName);
     });
+    if (err) throw err;
     if (!ok) throw new Error(`Premiere rejected: ${undoName}`);
   }
 
@@ -52,31 +54,48 @@
     return { clips: out, count: n };
   }
 
+  async function trackIndexOf(ti, fallback) { try { const i = await ti.getTrackIndex(); return typeof i === "number" ? i : fallback; } catch (e) { return fallback; } }
+
   // ---------- add to the timeline ----------
-  // At the playhead, on the first empty track above everything under the playhead.
+  // Clips on one track that touch [from, to), as { ti, s, e }.
+  async function clipsBetween(seq, trackIdx, from, to) {
+    const track = await seq.getVideoTrack(trackIdx);
+    if (!track) return [];
+    const items = await track.getTrackItems(ppro.Constants.TrackItemType.CLIP, false);
+    const all = await Promise.all(items.map(async (ti) => ({ ti, s: (await ti.getStartTime()).seconds, e: (await ti.getEndTime()).seconds })));
+    return all.filter((x) => x.s < to - 1e-4 && x.e > from + 1e-4);
+  }
+  // Placing a template overwrites whatever is on that track for its whole length, so: the lowest
+  // track that is clear from start to end, above everything under the playhead. Reads from the top
+  // down and stops at the first track with something under the playhead (lower ones don't matter).
+  // Returns the track count when only a new track would do.
+  async function clearTrack(seq, from, to, above) {
+    const count = await seq.getVideoTrackCount();
+    let pick = count;
+    for (let i = count - 1; i >= above; i--) {
+      const hits = await clipsBetween(seq, i, from, to);
+      if (hits.some((x) => x.s <= from + 1e-4)) break;
+      if (!hits.length) pick = i;
+    }
+    return { track: pick, count };
+  }
+
+  // At the playhead, never on top of another clip.
   async function addToTimeline(key) {
     const project = await activeProject();
     const seq = await project.getActiveSequence();
-    if (!seq) throw new Error("Open a sequence first.");
+    if (!seq || seq.name === SCRATCH) throw new Error("Open a sequence first.");
     const at = await seq.getPlayerPosition();
-    const t = at.seconds;
-    const { clips, count } = await videoClips(seq);
-    let top = -1;
-    for (const { ti, track } of clips) {
-      const s = (await ti.getStartTime()).seconds, e = (await ti.getEndTime()).seconds;
-      if (s <= t + 1e-6 && e > t + 1e-6) top = Math.max(top, track);
-    }
-    const want = Math.max(1, top + 1);
-    const path = L.pathOf(key);
-    note(`add ${key} at ${t.toFixed(2)}s on V${want + 1} (tracks: ${count})`);
+    const t = at.seconds, len = (L.lib.items[key] || {}).dur || 5;
+    const { track: want, count } = await clearTrack(seq, t, t + len, 1);
+    note(`add ${key} at ${t.toFixed(2)}s for ${len.toFixed(2)}s on V${want + 1} (tracks: ${count})`);
     let items = [];
-    try { items = insertMogrt(project, seq, path, at, want); } catch (e) { note("insert threw " + e); }
-    if (!items.length && want >= count) {
-      // Premiere may not make a new track for graphics: use the top one instead.
-      try { items = insertMogrt(project, seq, path, at, Math.max(0, count - 1)); } catch (e) { note("retry threw " + e); }
-    }
+    try { items = insertMogrt(project, seq, L.pathOf(key), at, want); } catch (e) { note("insert threw " + e); }
+    if (!items.length && want >= count) throw new Error("No free video track at the playhead. Add a track above, then try again.");
     if (!items.length) throw new Error("Premiere didn't add it. Is the sequence locked?");
-    return { track: want + 1 };
+    const landedOn = await trackIndexOf(items[0], want);
+    if (want >= count && landedOn < count) throw new Error(`Premiere put it on V${landedOn + 1}, over another clip. Undo, add a video track above, then try again.`);
+    return { track: landedOn + 1 };
   }
 
   // ---------- previews ----------
@@ -106,26 +125,42 @@
     }
     return out;
   }
-  // Removes project items that weren't there before (the scratch sequence, and any bin or
-  // graphic item Premiere made for the templates).
-  async function removeNewItems(project, before) {
+  const idOf = (it) => { try { return String(ppro.ProjectItem.cast(it).getId()); } catch (e) { return ""; } };
+  // Removes only what making previews put in the project: the scratch sequence and the project items
+  // of the templates placed in it (`mine`), then the bin Premiere made for them if it's now empty.
+  // Anything else that turned up meanwhile (Tyler importing footage) is left alone.
+  async function removeOwnItems(project, before, mine) {
     const root = await project.getRootItem();
-    const kill = [];
-    const walk = async (folder, depth) => {
+    const walk = async (folder, depth, visit) => {
       let items = [];
       try { items = await folder.getItems(); } catch (e) { return; }
       for (const it of items) {
-        let id = ""; try { id = ppro.ProjectItem.cast(it).getId(); } catch (e) {}
-        if (id && !before.has(id)) { kill.push({ folder, it }); continue; }
-        const f = depth > 0 ? binOf(it) : null;
-        if (f) await walk(f, depth - 1);
+        const bin = binOf(it);
+        await visit(folder, it, bin);
+        if (bin && depth > 0) await walk(bin, depth - 1, visit);
       }
     };
-    await walk(root, 2);
-    if (!kill.length) return 0;
-    try { runTransaction(project, "Tidy up TO Graphics previews", () => kill.map(({ folder, it }) => folder.createRemoveItemAction(it))); }
-    catch (e) { note("tidy failed " + e); }
-    return kill.length;
+    const remove = (kill) => {
+      if (!kill.length) return;
+      try { runTransaction(project, "Tidy up TO Graphics previews", () => kill.map(({ folder, it }) => folder.createRemoveItemAction(it))); }
+      catch (e) { note("tidy failed " + e); }
+    };
+    const kill = [], left = [];
+    await walk(root, 2, (folder, it, bin) => {
+      const id = idOf(it);
+      if (bin || !id || before.has(id)) return;
+      if (mine.has(id) || it.name === SCRATCH) kill.push({ folder, it }); else left.push(it.name);
+    });
+    remove(kill);
+    if (left.length) note(`left ${left.length} new project items alone`);
+    const bins = [];
+    await walk(root, 2, async (folder, it, bin) => {
+      const id = idOf(it);
+      if (!bin || !id || before.has(id) || !/motion graphics/i.test(it.name || "")) return;
+      let inside = null; try { inside = await bin.getItems(); } catch (e) {}
+      if (inside && !inside.length) bins.push({ folder, it });
+    });
+    remove(bins);
   }
 
   async function exists(path) { const e = await L.entryAt(path); return !!(e && !e.isFolder); }
@@ -135,8 +170,18 @@
     try { return (await e.getMetadata()).size || 0; } catch (err) { return 0; }
   }
   async function landed(path, tries) {
-    for (let i = 0; i < (tries || 16); i++) { if (await exists(path)) return true; await wait(250); }
+    for (let i = 0; i < (tries || 16) * 5; i++) { if (await exists(path)) return true; await wait(50); }
     return false;
+  }
+  // The rendered frame's bytes, once Premiere has finished writing it.
+  async function frameBytes(folder, name) {
+    let data = null;
+    for (let i = 0; i < 20; i++) {
+      try { data = await (await folder.getEntry(name)).read({ format: storage.formats.binary }); } catch (e) {}
+      if (data && window.TOPixels.complete(data)) return data;
+      await wait(50);
+    }
+    return data;
   }
 
   async function setFrameSize(project, seq, w, h) {
@@ -161,12 +206,13 @@
     });
   }
 
-  // keys: templates to make previews for. onEach(key, ok) after each one.
-  async function makePreviews(keys, onEach) {
+  // keys: templates to make previews for. onEach(key, ok) after each one; stop() true ends early.
+  async function makePreviews(keys, onEach, stop) {
     const project = await activeProject();
     const thumbs = await L.thumbsFolder();
     const dir = thumbs.nativePath;
     const before = await itemIds(await project.getRootItem(), null, 2);
+    const mine = new Set();
     const prevActive = await project.getActiveSequence();
     let scratch = null, curSize = "";
     let done = 0;
@@ -174,23 +220,28 @@
       scratch = await project.createSequence(SCRATCH);
       if (!scratch) throw new Error("Premiere didn't make the preview sequence.");
       for (const key of keys) {
+        if (stop && stop()) break;
         const it = L.lib.items[key];
         if (!it) continue;
         let ok = false;
+        const made = [];
         try {
           const w = it.w || 1920, h = it.h || 1080;
           if (curSize !== w + "x" + h) { await setFrameSize(project, scratch, w, h); curSize = w + "x" + h; }
           const placed = insertMogrt(project, scratch, L.pathOf(key), 0, 0);
           if (!placed.length) throw new Error("insert gave nothing");
+          for (const ti of placed) { try { const id = idOf(await ti.getProjectItem()); if (id && !before.has(id)) mine.add(id); } catch (e) {} }
           // Give After Effects a moment to load the template before the first frame.
-          await wait(900);
+          await wait(600);
           const dur = it.dur || 5;
-          // Small previews: about 360px on the long side.
-          const scale = 360 / Math.max(w, h);
+          // Small previews: about 540px on the long side, so zoomed-in ones stay sharp.
+          const scale = 540 / Math.max(w, h);
           const pw = Math.max(2, Math.round(w * scale / 2) * 2), ph = Math.max(2, Math.round(h * scale / 2) * 2);
-          const base = "t" + hash(key);
-          const made = [];
-          let best = null, bestScore = -1, offlineSeen = false, lastRed = null;
+          // A name of its own per template and version, so two templates never share a picture.
+          if (!it.tid) it.tid = L.uid();
+          const base = `t${it.tid}_${(it.thumbV || 0) + 1}`;
+          const good = [];   // { name, at, score, crop }
+          let offlineSeen = false, lastRed = null;
           const points = it.thumbAt ? [it.thumbAt] : [0.5, 0.75, 0.3];
           for (let i = 0; i < points.length; i++) {
             const at = T(Math.min(dur - 0.05, dur * points[i]));
@@ -203,38 +254,33 @@
               if (!(await landed(full, 8))) { try { r = await ppro.Exporter.exportSequenceFrame(scratch, at, full, dir, pw, ph); } catch (e) {} }
               if (!(await landed(full, 20))) { note(`no frame for ${key} at ${points[i]} (${r})`); break; }
               made.push(name);
-              await wait(150);
               let look = null;
-              try { look = window.TOPixels.analyse(await (await thumbs.getEntry(name)).read({ format: storage.formats.binary })); } catch (e) {}
+              try { look = window.TOPixels.analyse(await frameBytes(thumbs, name)); } catch (e) {}
               if (look && look.offline) { offlineSeen = true; lastRed = name; note(`${key}: offline frame, waiting (try ${tryN + 1})`); await wait(800 + tryN * 700); continue; }
               if (look && look.blank && tryN < 2) { await wait(800); continue; }
-              const score = look ? look.score : await sizeOf(full) / 1000;
-              if (score > bestScore) { bestScore = score; best = name; }
+              good.push({ name, at: points[i], score: look ? look.score : await sizeOf(full) / 1000, crop: look ? look.crop : null });
               break;
             }
           }
+          let best = good.reduce((a, b) => (!a || b.score > a.score ? b : a), null);
           // Still red after all that: it may just be a red template, so keep the frame anyway.
-          if (!best && lastRed) { best = lastRed; note(`${key}: kept a mostly-red frame (red template, or still offline)`); }
+          if (!best && lastRed) { best = { name: lastRed, crop: null }; good.push(best); note(`${key}: kept a mostly-red frame (red template, or still offline)`); }
           await removeTrackItems(project, scratch, placed);
           it.previewTried = it.mtime;
           if (best) {
-            // Keep the chosen one as <base>.png, delete the others.
-            const final = `${base}.png`;
-            const data = await (await thumbs.getEntry(best)).read({ format: storage.formats.binary });
-            const out = await thumbs.createFile(final, { overwrite: true });
-            await out.write(data, { format: storage.formats.binary });
-            for (const n of made) { try { await (await thumbs.getEntry(n)).delete(); } catch (e) {} }
-            if (it.thumb && it.thumb !== final) { try { await (await thumbs.getEntry(it.thumb)).delete(); } catch (e) {} }
-            it.thumb = final;
+            // The other frames are kept too: the panel flicks through them on hover.
+            const old = { thumb: it.thumb, frames: it.frames };
+            it.thumb = best.name;
+            it.frames = good.sort((a, b) => a.at - b.at).map((g) => g.name);
+            it.crop = best.crop;
             it.thumbFor = it.mtime;
             it.thumbV = (it.thumbV || 0) + 1;
+            await L.dropThumbs({ thumb: old.thumb, frames: old.frames });
             ok = true;
             done++;
-          } else {
-            for (const n of made) { try { await (await thumbs.getEntry(n)).delete(); } catch (e) {} }
-            if (offlineSeen) note(`${key}: still Media Offline after waiting, no preview kept`);
-          }
+          } else if (offlineSeen) note(`${key}: still Media Offline after waiting, no preview kept`);
         } catch (e) { note(`preview ${key}: ${e && e.message ? e.message : e}`); }
+        for (const n of made) if (!(it.frames || []).includes(n)) { try { await (await thumbs.getEntry(n)).delete(); } catch (e) {} }
         L.save();
         if (onEach) onEach(key, ok);
       }
@@ -246,14 +292,9 @@
         try { deleted = await project.deleteSequence(scratch); } catch (e) {}
         if (!deleted) note("deleteSequence failed, tidying by hand");
       }
-      await removeNewItems(project, before);
+      await removeOwnItems(project, before, mine);
     }
     return done;
-  }
-  function hash(s) {
-    let h = 2166136261;
-    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
-    return (h >>> 0).toString(36);
   }
 
   // ---------- finding uses ----------
@@ -281,53 +322,51 @@
     return names;
   }
 
-  async function isUseOf(ti, it) {
-    let name = "";
-    try { name = await ti.getName(); } catch (e) {}
-    let pname = "";
-    try { const pi = await ti.getProjectItem(); pname = pi ? pi.name : ""; } catch (e) {}
-    const want = (it.name || "").toLowerCase();
-    if (!want || (name.toLowerCase() !== want && pname.toLowerCase() !== want)) return false;
-    if (!it.controls || !it.controls.length) return true;
-    const comps = await componentsOf(ti);
-    const all = new Set();
-    for (const { c } of comps) for (const n of paramNames(c)) all.add(n);
-    return it.controls.some((n) => all.has(n));
-  }
-
-  // Every use of these templates in the open project: [{ key, seq, ti, track, start, end }]
-  async function findUses(keys, onlyActive) {
+  // Every use of these templates in the open project: [{ key, seq, ti, track, start, end }].
+  // Copies made before a rename are found by the template's old names, unless another template
+  // has that name now.
+  async function findUses(keys) {
     const project = await activeProject();
-    let seqs = [];
-    if (onlyActive) { const s = await project.getActiveSequence(); if (s) seqs = [s]; }
-    else seqs = await project.getSequences();
-    const want = keys.map((k) => [k, L.lib.items[k]]).filter(([, it]) => it && it.name);
+    const byName = new Map(), taken = new Set(Object.values(L.lib.items).map((x) => (x.name || "").toLowerCase()));
+    for (const key of keys) {
+      const it = L.lib.items[key];
+      if (!it || !it.name) continue;
+      for (const n of [it.name, ...(it.aliases || []).filter((a) => !taken.has(a.toLowerCase()))]) if (!byName.has(n.toLowerCase())) byName.set(n.toLowerCase(), key);
+    }
     const out = [];
-    for (const seq of seqs) {
+    for (const seq of await project.getSequences()) {
       if (seq.name === SCRATCH) continue;
       const { clips } = await videoClips(seq);
-      for (const { ti, track } of clips) {
-        for (const [key, it] of want) {
-          if (await isUseOf(ti, it)) {
-            out.push({ key, seq, ti, track, start: await ti.getStartTime(), end: await ti.getEndTime() });
-            break;
-          }
+      const hits = await Promise.all(clips.map(async ({ ti, track }) => {
+        let name = ""; try { name = await ti.getName(); } catch (e) {}
+        let key = byName.get(String(name || "").toLowerCase());
+        if (!key) { try { const pi = await ti.getProjectItem(); key = byName.get(String((pi && pi.name) || "").toLowerCase()); } catch (e) {} }
+        if (!key) return null;
+        const it = L.lib.items[key];
+        if (it.controls && it.controls.length) {
+          const all = new Set();
+          for (const { c } of await componentsOf(ti)) for (const n of paramNames(c)) all.add(n);
+          if (!it.controls.some((n) => all.has(n))) return null;
         }
-      }
+        return { key, seq, ti, track, start: await ti.getStartTime(), end: await ti.getEndTime() };
+      }));
+      out.push(...hits.filter(Boolean));
     }
     return out;
   }
 
   // ---------- swapping in a new version ----------
   // Reads every setting of the old graphic (text, numbers, checkboxes, colours, and its
-  // Motion/Opacity), removes it, places the new version in exactly the same spot and length,
-  // then puts the settings back where the new version has a control with the same name.
+  // Motion/Opacity), places the new version in exactly the same spot and length, then puts the
+  // settings back where the new version has a control with the same name. The old graphic only goes
+  // once the new one is on the timeline, so a failed swap leaves it where it was.
   async function readParams(ti) {
-    const out = [];
+    const out = [], effects = [];
     const comps = await componentsOf(ti);
     const seen = {};
-    for (const { c, match } of comps) {
+    for (const { c, match, disp } of comps) {
       const nth = (seen[match] = (seen[match] || 0) + 1);
+      effects.push({ match, nth, disp });
       let n = 0; try { n = c.getParamCount(); } catch (e) {}
       for (let i = 0; i < n; i++) {
         let p = null; try { p = c.getParam(i); } catch (e) { continue; }
@@ -340,7 +379,8 @@
         out.push({ match, nth, name, v });
       }
     }
-    return out;
+    let inPoint = null; try { inPoint = (await ti.getInPoint()).seconds; } catch (e) {}
+    return { params: out, effects, inPoint };
   }
 
   function keyframeFor(p, v) {
@@ -356,11 +396,28 @@
     return null;
   }
 
+  // Effects Tyler added to the old graphic (a blur, say) that the new one doesn't have yet.
+  // Returns the names of any that couldn't be added.
+  async function addEffects(project, ti, effects) {
+    const have = {}, lost = [];
+    for (const { match } of await componentsOf(ti)) have[match] = (have[match] || 0) + 1;
+    for (const { match, nth, disp } of effects) {
+      if (!match || (have[match] || 0) >= nth) continue;
+      try {
+        const comp = await ppro.VideoFilterFactory.createComponent(match);
+        const chain = await ti.getComponentChain();
+        runTransaction(project, "Copy effect to new graphic", () => [chain.createAppendComponentAction(comp)]);
+        have[match] = (have[match] || 0) + 1;
+      } catch (e) { lost.push(disp || match); note(`effect ${match} not copied: ${e}`); }
+    }
+    return lost;
+  }
+
   async function writeParams(project, ti, saved) {
     const comps = await componentsOf(ti);
     const seen = {};
-    const actions = [];
-    let copied = 0, skipped = 0, animated = 0;
+    const jobs = [];
+    let skipped = 0, animated = 0;
     const byKey = new Map(saved.map((s) => [`${s.match}#${s.nth}#${s.name}`, s]));
     for (const { c, match } of comps) {
       const nth = (seen[match] = (seen[match] || 0) + 1);
@@ -369,18 +426,29 @@
         let p = null; try { p = c.getParam(i); } catch (e) { continue; }
         const s = byKey.get(`${match}#${nth}#${p.displayName}`);
         if (!s) continue;
-        if (s.varying) { animated++; continue; }
-        const k = keyframeFor(p, s.v);
-        if (!k) { skipped++; continue; }
-        try { actions.push(p.createSetValueAction(k, true)); copied++; } catch (e) { skipped++; }
+        if (s.varying) animated++; else jobs.push({ p, v: s.v });
       }
     }
-    if (actions.length) {
-      try { runTransaction(project, "Copy settings to new graphic", () => actions); }
-      catch (e) {
+    const actionFor = ({ p, v }) => {
+      const k = keyframeFor(p, v);
+      if (!k) throw new Error("no keyframe for this value");
+      return p.createSetValueAction(k, true);
+    };
+    let copied = 0;
+    if (jobs.length) {
+      // Those that can't be made are left out; the rest go in as one undo step.
+      let ready = 0, left = 0;
+      try {
+        runTransaction(project, "Copy settings to new graphic", () => {
+          ready = left = 0;
+          const out = [];
+          for (const j of jobs) { try { out.push(actionFor(j)); ready++; } catch (e) { left++; } }
+          return out;
+        });
+        copied = ready; skipped += left;
+      } catch (e) {
         // One bad value spoils the batch: try them one by one.
-        copied = 0;
-        for (const a of actions) { try { runTransaction(project, "Copy setting", () => [a]); copied++; } catch (e2) { skipped++; } }
+        for (const j of jobs) { try { runTransaction(project, "Copy setting", () => [actionFor(j)]); copied++; } catch (e2) { skipped++; } }
       }
     }
     return { copied, skipped, animated };
@@ -397,84 +465,82 @@
   }
 
   async function swapOne(project, use) {
-    const { seq, ti, track, key } = use;
-    const start = use.start, end = use.end;
-    const saved = await readParams(ti);
-    const before = await trackStarts(seq, track);
-    const others = before.filter((x) => x.s > start.seconds + 1e-4);
-    const it = L.lib.items[key] || {};
+    const { seq, ti, track, key, start, end } = use;
+    const old = await readParams(ti);
+    const len = (L.lib.items[key] || {}).dur || 5;
+    const others = (await trackStarts(seq, track)).filter((x) => x.s > start.seconds + 1e-4);
     const nextStart = others.length ? Math.min(...others.map((x) => x.s)) : Infinity;
-    const roomy = nextStart >= start.seconds + (it.dur || 0) - 1e-3;
-    // 1) remove the old one (no ripple)
-    await removeTrackItems(project, seq, [ti]);
-    if (!roomy) {
-      // The new version's default length would run into the next clip on this track, so it's
-      // placed on a spare track above, trimmed, then copied down into the gap and removed.
-      const viaTop = await swapViaTop(project, seq, key, start, end, track);
-      if (viaTop) {
-        const res = await writeParams(project, viaTop, saved);
-        note(`swapped ${key} via top track: ${res.copied} copied`);
-        return res;
-      }
-      note("top-track route failed, placing directly");
-    }
-    // 2) place the new version where it was
+    // When the new version's own length would run into the next clip on this track, it goes in on a
+    // clear track above, gets trimmed, and is then copied down.
+    const roomy = nextStart >= start.seconds + len - 1e-3;
+    const { item, moved } = roomy ? await swapInPlace(project, use, others) : await swapViaTop(project, use, len);
+    const effects = await addEffects(project, item, old.effects);
+    const res = await writeParams(project, item, old.params);
+    let trimmed = false;
+    if (old.inPoint !== null) { try { trimmed = Math.abs((await item.getInPoint()).seconds - old.inPoint) > 0.05; } catch (e) {} }
+    note(`swapped ${key} in ${seq.name} V${track + 1} at ${start.seconds.toFixed(2)}s: ${res.copied} copied, ${res.skipped} skipped, ${res.animated} animated, ${effects.length} effects lost`);
+    return Object.assign(res, { effects, trimmed, moved });
+  }
+
+  // Straight over the old one: placing a template overwrites what's under it.
+  async function swapInPlace(project, use, others) {
+    const { seq, ti, track, key, start, end } = use;
     const placed = insertMogrt(project, seq, L.pathOf(key), start, track);
-    const fresh = placed.find((x) => { try { return x.getTrackIndex !== undefined; } catch (e) { return false; } }) || placed[0];
-    if (!fresh) throw new Error("Premiere didn't place the new version");
-    // 3) if Premiere pushed later clips along, move them back
+    if (!placed.length) throw new Error("Premiere didn't place the new version");
+    // If Premiere pushed clips along instead of overwriting, the old one is still there whole:
+    // take it out and move the later clips back.
     const fixes = [];
     for (const o of others) {
       let now = o.s; try { now = (await o.ti.getStartTime()).seconds; } catch (e) {}
-      const shift = now - o.s;
-      if (Math.abs(shift) > 1e-3) fixes.push({ ti: o.ti, shift });
+      if (Math.abs(now - o.s) > 1e-3) fixes.push({ ti: o.ti, shift: now - o.s });
     }
-    // 4) same length as before
-    let newItem = fresh;
-    try {
-      const all = await trackStarts(seq, track);
-      const hit = all.find((x) => Math.abs(x.s - start.seconds) < 1e-3);
-      if (hit) newItem = hit.ti;
-    } catch (e) {}
-    try { runTransaction(project, "Match graphic length", () => [newItem.createSetEndAction(end)]); }
-    catch (e) { note("set end failed " + e); }
+    if (fixes.length) await removeTrackItems(project, seq, [ti]);
     if (fixes.length) {
       note(`moved back ${fixes.length} clips`);
       try { runTransaction(project, "Put clips back", () => fixes.map((f) => f.ti.createMoveAction(ppro.TickTime.createWithSeconds(-f.shift)))); }
       catch (e) { note("move back failed " + e); }
     }
-    // 5) settings across
-    const res = await writeParams(project, newItem, saved);
-    note(`swapped ${key} in ${seq.name} V${track + 1} at ${start.seconds.toFixed(2)}s: ${res.copied} copied, ${res.skipped} skipped, ${res.animated} animated`);
-    return res;
+    // A longer old graphic leaves its tail behind the new one.
+    const now = await trackStarts(seq, track);
+    const tail = now.filter((x) => x.s > start.seconds + 1e-3 && x.s < end.seconds - 1e-3 && !others.some((o) => Math.abs(o.s - x.s) < 1e-3));
+    if (tail.length) await removeTrackItems(project, seq, tail.map((x) => x.ti));
+    const hit = now.find((x) => Math.abs(x.s - start.seconds) < 1e-3);
+    const item = hit ? hit.ti : placed[0];
+    try { runTransaction(project, "Match graphic length", () => [item.createSetEndAction(end)]); }
+    catch (e) { note("set end failed " + e); }
+    return { item, moved: false };
   }
 
-  async function swapViaTop(project, seq, key, start, end, track) {
+  async function swapViaTop(project, use, len) {
+    const { seq, ti, track, key, start, end } = use;
+    const spare = await clearTrack(seq, start.seconds, start.seconds + len, track + 1);
+    const placed = insertMogrt(project, seq, L.pathOf(key), start, spare.track);
+    const tmp = placed[0];
+    if (!tmp) throw new Error("no spare track above for the new version");
+    const tmpTrack = await trackIndexOf(tmp, spare.track);
+    if (tmpTrack !== spare.track && tmpTrack < spare.count) throw new Error(`Premiere put the new version on V${tmpTrack + 1} instead`);
+    runTransaction(project, "Match graphic length", () => [tmp.createSetEndAction(end)]);
+    await removeTrackItems(project, seq, [ti]);
     try {
-      const count = await seq.getVideoTrackCount();
-      const placed = insertMogrt(project, seq, L.pathOf(key), start, count);
-      const tmp = placed[0];
-      if (!tmp) return null;
-      let tmpTrack = count;
-      try { tmpTrack = await tmp.getTrackIndex(); } catch (e) {}
-      if (tmpTrack === track) return null;
-      runTransaction(project, "Match graphic length", () => [tmp.createSetEndAction(end)]);
       const editor = ppro.SequenceEditor.getEditor(seq);
       runTransaction(project, "Place new graphic", () => [editor.createCloneTrackItemAction(tmp, T(0), track - tmpTrack, 0, true, false)]);
-      await removeTrackItems(project, seq, [tmp]);
-      const all = await trackStarts(seq, track);
-      const hit = all.find((x) => Math.abs(x.s - start.seconds) < 1e-3);
-      return hit ? hit.ti : null;
-    } catch (e) { note("via top failed " + e); return null; }
+      const hit = (await trackStarts(seq, track)).find((x) => Math.abs(x.s - start.seconds) < 1e-3);
+      if (hit) { await removeTrackItems(project, seq, [tmp]); return { item: hit.ti, moved: false }; }
+    } catch (e) { note("copy down failed " + e); }
+    // Couldn't copy it down: the new one stays, right place and length, on the track above.
+    return { item: tmp, moved: true };
   }
 
   async function swapUses(uses, onEach) {
     const project = await activeProject();
-    const sum = { done: 0, failed: 0, copied: 0, skipped: 0, animated: 0 };
+    const sum = { done: 0, failed: 0, copied: 0, skipped: 0, animated: 0, moved: 0, trimmed: 0, effects: [] };
     for (const u of uses) {
       try {
         const r = await swapOne(project, u);
         sum.done++; sum.copied += r.copied; sum.skipped += r.skipped; sum.animated += r.animated;
+        if (r.moved) sum.moved++;
+        if (r.trimmed) sum.trimmed++;
+        sum.effects.push(...r.effects);
       } catch (e) { sum.failed++; note("swap failed " + (e && e.message ? e.message : e)); }
       if (onEach) onEach(u);
     }

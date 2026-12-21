@@ -13,12 +13,15 @@ let busy = false;
 let selected = "";
 let clientFilter = "all";        // "all" | "fav" | "none" | client id
 let typeFilter = "";
-const thumbCache = new Map();   // key -> { v, url }
+const picked = new Set();        // several templates chosen with cmd-click / shift-click
+let dialogs = 0;                 // open pop-ups: the folder check waits while there is one
+let ready = false;               // the saved library has been read
+const thumbCache = new Map();   // preview file -> data url
 
 // ---------- dialogs ----------
 // Roomy fixed sizes with the content scrolling inside, so nothing is ever clipped. The window's
 // own close button closes it (no Done buttons); the title bar just says the panel's name.
-function showDlg(id, w, h) {
+async function showDlg(id, w, h) {
   // Seen in Premiere 27: the window keeps the size it first opened at (asking 230 still gave 250),
   // the <dialog> element only paints as tall as its content or CSS height (grey showed under it),
   // and it adds ~36px padding all round. Never shrink a dialog's size once shipped. So the
@@ -27,7 +30,9 @@ function showDlg(id, w, h) {
   const d = $(id), inner = d.querySelector(".dlg");
   d.style.width = w + "px"; d.style.height = h + "px"; d.style.overflow = "hidden";
   if (inner) { inner.style.height = (h - 72) + "px"; inner.style.maxHeight = ""; inner.style.overflowY = "auto"; }
-  return d.uxpShowModal({ title: "TO Graphics", resize: "none", size: { width: w, height: h } });
+  dialogs++;
+  try { return await d.uxpShowModal({ title: "TO Graphics", resize: "none", size: { width: w, height: h } }); }
+  finally { dialogs--; }
 }
 
 // ---------- status ----------
@@ -51,6 +56,12 @@ function visible(it) {
 function clientName(id) { const c = L.clientById(id); return c ? c.name : ""; }
 function fmtDur(s) { if (!s) return ""; return s < 10 ? (Math.round(s * 10) / 10) + "s" : Math.round(s) + "s"; }
 function keys() { return Object.keys(lib.items); }
+const query = () => String($("search").value || "").trim().toLowerCase();
+// Adding or swapping while previews render would land in the preview sequence.
+function blocked() {
+  if (previewing) { setStatus("Previews are being made. Wait for them to finish, or press Stop.", "err"); return true; }
+  return busy;
+}
 
 // Base64 for preview images (UXP has no FileReader for this).
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -67,17 +78,26 @@ function b64(buf) {
   }
   return out;
 }
-async function thumbUrl(key) {
+const thumbLoads = new Map();   // file -> promise, so a preview is never read twice at once
+function thumbUrl(key) {
   const it = lib.items[key];
-  if (!it || !it.thumb) return "";
-  const hit = thumbCache.get(key);
-  if (hit && hit.v === it.thumbV && hit.file === it.thumb) return hit.url;
-  try {
-    const f = await (await L.thumbsFolder()).getEntry(it.thumb);
-    const url = (/\.png$/i.test(it.thumb) ? "data:image/png;base64," : "data:image/jpeg;base64,") + b64(await f.read({ format: storage.formats.binary }));
-    thumbCache.set(key, { v: it.thumbV, file: it.thumb, url });
-    return url;
-  } catch (e) { return ""; }
+  return it && it.thumb ? frameUrl(it.thumb) : Promise.resolve("");
+}
+function frameUrl(file) {
+  if (thumbCache.has(file)) return Promise.resolve(thumbCache.get(file));
+  if (!thumbLoads.has(file)) thumbLoads.set(file, (async () => {
+    try {
+      const f = await (await L.thumbsFolder()).getEntry(file);
+      const data = await f.read({ format: storage.formats.binary });
+      const url = (/\.png$/i.test(file) ? "data:image/png;base64," : "data:image/jpeg;base64,") + b64(data);
+      thumbCache.set(file, url);
+      // Previews made before 1.1.7 don't say where the graphic sits in the frame: work it out once.
+      for (const it of Object.values(lib.items)) if (it.thumb === file && it.crop === undefined) { const look = window.TOPixels.analyse(data); it.crop = look ? look.crop : null; L.save(); }
+      return url;
+    } catch (e) { return ""; }
+    finally { thumbLoads.delete(file); }
+  })());
+  return thumbLoads.get(file);
 }
 
 // ---------- client chips (wrap, never scroll) ----------
@@ -91,7 +111,7 @@ function renderClients() {
     d.textContent = label;
     if (n !== undefined) { const s = document.createElement("span"); s.className = "n"; s.textContent = n; d.appendChild(s); }
     if (title) d.title = title;
-    d.addEventListener("click", () => { clientFilter = id; render(); });
+    d.addEventListener("click", () => { clientFilter = id; prefs().lastClient = id; L.save(); picked.clear(); render(); });
     box.appendChild(d);
   };
   chip("all", "All", all.length);
@@ -135,11 +155,36 @@ function inType(it) {
 }
 
 // ---------- grid ----------
-let renderSeq = 0;
-async function render() {
-  const mine = ++renderSeq;
+// Tiles are kept between renders and only rebuilt when something on them changed, so searching,
+// starring and filtering don't blank the previews.
+const tileCache = new Map();    // "" or "recent:" + key -> { sig, el, frame, w, h }
+let order = [];                 // keys as shown, for the arrow keys and shift-click
+const GAP = 6;
+const SIZES = { s: { col: 74, h: 92 }, m: { col: 100, h: 140 }, l: { col: 156, h: 230 } };
+
+function colsNow() {
+  const grid = $("grid"), size = SIZES[prefs().size] || SIZES.m;
+  let w = grid.clientWidth || grid.offsetWidth || 332;
+  if (grid.offsetWidth && grid.offsetWidth - w < 4) w -= 14;   // keep room for the scrollbar
+  const n = Math.max(1, Math.floor(w / (size.col + GAP)));
+  return { n, w: Math.floor(w / n) - GAP, h: size.h };
+}
+// What's shown of a template: the graphic itself when zoomed in, else the whole frame.
+function viewOf(it) {
+  const ratio = L.shapeOf(it).ratio, c = prefs().zoom !== false && it.crop;
+  return c ? { ratio: ratio * c.w / c.h, crop: c } : { ratio, crop: null };
+}
+// Puts the preview in a box w × h, zoomed in on `crop` if there is one.
+function placeImg(img, w, h, crop) {
+  const c = crop || { x: 0, y: 0, w: 1, h: 1 }, iw = w / c.w, ih = h / c.h;
+  img.width = Math.round(iw); img.height = Math.round(ih);
+  Object.assign(img.style, { position: "absolute", width: Math.round(iw) + "px", height: Math.round(ih) + "px", left: Math.round(-c.x * iw) + "px", top: Math.round(-c.y * ih) + "px" });
+}
+
+function render() {
+  if (!ready) return;
   renderClients();
-  const q = String($("search").value || "").trim().toLowerCase();
+  const q = query();
   const inClientList = keys().filter((k) => visible(lib.items[k]) && inClient(lib.items[k]));
   renderTypes(inClientList);
   const list = inClientList.filter((k) => {
@@ -148,78 +193,111 @@ async function render() {
     if (q && !(`${it.name} ${clientName(it.client)} ${(it.types || []).join(" ")}`.toLowerCase().includes(q))) return false;
     return true;
   });
-  // Newest-changed first inside "All", else by name.
   list.sort((a, b) => (lib.items[a].name || a).localeCompare(lib.items[b].name || b, undefined, { numeric: true }));
-  const grid = $("grid");
-  grid.innerHTML = "";
+  for (const k of [...picked]) if (!list.includes(k)) picked.delete(k);
   $("count").textContent = list.length ? `${list.length} template${list.length === 1 ? "" : "s"}` : "";
+  const cols = colsNow();
+  const nodes = [];
+  order = [];
+  const heading = (text, n) => {
+    const h = document.createElement("div");
+    h.className = "group disp";
+    h.textContent = text;   // as typed (Tyler names some clients in lowercase)
+    if (n) { const s = document.createElement("span"); s.className = "n"; s.textContent = n; h.appendChild(s); }
+    nodes.push(h);
+  };
   if (!list.length) {
     const e = document.createElement("div");
     e.className = "empty";
-    e.textContent = keys().length ? "Nothing here. Try another client or type." : "No templates yet. Export a Motion Graphics Template from After Effects to Local Templates, or press Add.";
-    grid.appendChild(e);
-    renderDetail();
-    return;
+    e.textContent = keys().length ? "Nothing here. Try another client or type." : "No templates yet. Export a Motion Graphics Template from After Effects to Local Templates, or press Import.";
+    nodes.push(e);
+  }
+  const plain = !q && !typeFilter;
+  // One row of the last few added, when there's enough below to make it worth having.
+  const recent = plain && list.length > 12 ? list.filter((k) => lib.items[k].used).sort((a, b) => lib.items[b].used - lib.items[a].used) : [];
+  if (recent.length) {
+    heading("Recently used");
+    nodes.push(...rows(recent, cols, "recent:", 1));
   }
   // In "All", group by client.
   const groups = new Map();
-  if (clientFilter === "all" && !q && !typeFilter) {
+  if (clientFilter === "all" && plain) {
     for (const k of list) {
       const g = clientName(lib.items[k].client) || "Unsorted";
       if (!groups.has(g)) groups.set(g, []);
       groups.get(g).push(k);
     }
   } else groups.set("", list);
-  const order = [...groups.keys()].sort((a, b) => (a === "Unsorted") - (b === "Unsorted") || a.localeCompare(b));
-  const tiles = [];
-  for (const g of order) {
-    if (g && groups.size > 1) {
-      const h = document.createElement("div");
-      h.className = "group disp";
-      h.textContent = g;   // as typed (Tyler names some clients in lowercase)
-      const n = document.createElement("span"); n.className = "n"; n.textContent = groups.get(g).length; h.appendChild(n);
-      grid.appendChild(h);
-    }
-    for (const k of groups.get(g)) { const t = tile(k); tiles.push([k, t]); grid.appendChild(t); }
+  for (const g of [...groups.keys()].sort((a, b) => (a === "Unsorted") - (b === "Unsorted") || a.localeCompare(b))) {
+    if (g && groups.size > 1) heading(g, groups.get(g).length);
+    else if (recent.length) heading(g || "Everything", list.length);
+    nodes.push(...rows(groups.get(g), cols, ""));
+    order.push(...groups.get(g));
   }
+  // Only touch what moved.
+  const grid = $("grid");
+  let at = grid.firstChild;
+  for (const n of nodes) { if (n === at) at = at.nextSibling; else grid.insertBefore(n, at); }
+  while (at) { const next = at.nextSibling; grid.removeChild(at); at = next; }
+  markChosen();
   renderDetail();
-  // Previews load after the grid is up.
-  for (const [k, t] of tiles) {
-    if (mine !== renderSeq) return;
-    const url = await thumbUrl(k);
-    if (url && mine === renderSeq) {
-      const box = t.querySelector(".frame");
-      const ph = box.querySelector(".ph");
-      if (ph) { const img = document.createElement("img"); img.src = url; img.width = ph.style.width.replace("px", "") * 1; img.height = ph.style.height.replace("px", "") * 1; box.replaceChild(img, ph); }
-    }
-  }
+  loadPreviews();
 }
 
-function tile(key) {
+// Lays templates out in rows of equal columns (wide templates take two, zoomed-in ones only when very wide), each row only as tall as
+// its tallest preview.
+function rows(list, cols, where, maxRows) {
+  const out = [];
+  let row = [], used = 0, count = 0;
+  const flush = () => {
+    if (!row.length) return;
+    const h = Math.max(...row.map((t) => t.h));
+    for (const t of row) t.slot.style.height = h + 2 + "px";
+    out.push(...row.map((t) => t.el));
+    row = []; used = 0; count++;
+  };
+  for (const k of list) {
+    const v = viewOf(lib.items[k]), span = v.ratio >= (v.crop ? 2.6 : 1.4) && cols.n > 1 ? 2 : 1;
+    if (used + span > cols.n) flush();
+    if (maxRows && count >= maxRows) break;
+    row.push(tile(k, where, cols.w * span + GAP * (span - 1), cols.h, v));
+    used += span;
+  }
+  if (!maxRows || count < maxRows) flush();
+  return out;
+}
+
+function tile(key, where, tw, maxH, view) {
   const it = lib.items[key];
+  const fw = tw - 14;
+  let h = maxH, w = Math.round(maxH * view.ratio);
+  if (w > fw) { w = fw; h = Math.max(8, Math.round(fw / view.ratio)); }
+  const fresh = it.updated && Date.now() - it.updated < 3 * 864e5 ? "upd" : it.added && Date.now() - it.added < 3 * 864e5 && it.seen !== true ? "new" : "";
+  // Client only when results aren't grouped by client already.
+  const grouped = clientFilter === "all" && !query() && !typeFilter && !where;
+  const meta = [grouped || L.clientById(clientFilter) ? "" : clientName(it.client), (it.types || [])[0], fmtDur(it.dur)].filter(Boolean).join(" · ");
+  const sig = JSON.stringify([it.name, it.file, tw, w, h, view.crop, it.thumb, it.fav, it.hidden, it.unhidden, fresh, meta]);
+  const hit = tileCache.get(where + key);
+  if (hit && hit.sig === sig) return hit;
+
   const t = document.createElement("div");
-  t.className = "tile" + (key === selected ? " sel" : "") + (it.hidden || (isCaption(it) && !it.unhidden) ? " hid" : "");
-  // Each preview is the comp itself, at the template's real shape (tall and thin for 9:16),
-  // sitting in a row-height slot so rows stay tidy.
-  const sh = L.shapeOf(it);
-  const sz = lib.prefs.size || "m";
-  const H = sz === "s" ? 110 : sz === "l" ? 250 : 160, W = sz === "s" ? 150 : sz === "l" ? 300 : 210;
-  let h = H, w = Math.round(H * sh.ratio);
-  if (w > W) { w = W; h = Math.round(W / sh.ratio); }
+  t.className = "tile" + (it.hidden || (isCaption(it) && !it.unhidden) ? " hid" : "");
+  t.style.width = tw + "px";
   const slot = document.createElement("div");
   slot.className = "slot";
-  slot.style.height = H + "px";
   const frame = document.createElement("div");
   frame.className = "frame";
   frame.style.width = w + "px"; frame.style.height = h + "px";
   slot.appendChild(frame);
-  t.style.width = Math.max(w, 96) + 14 + "px";
-  const ph = document.createElement("div");
-  ph.className = "ph";
-  ph.style.width = w + "px"; ph.style.height = h + "px";
-  ph.textContent = it.thumb ? "" : "No preview yet";
-  frame.appendChild(ph);
-  const fresh = it.updated && Date.now() - it.updated < 3 * 864e5 ? "upd" : it.added && Date.now() - it.added < 3 * 864e5 && it.seen !== true ? "new" : "";
+  const made = { sig, el: t, slot, frame, key, w, h, crop: view.crop, img: null };
+  if (it.thumb && thumbCache.has(it.thumb)) showImg(made, thumbCache.get(it.thumb));
+  else {
+    const ph = document.createElement("div");
+    ph.className = "ph";
+    ph.style.width = w + "px"; ph.style.height = h + "px";
+    ph.textContent = it.thumb ? "" : "No preview yet";
+    frame.appendChild(ph);
+  }
   if (fresh) { const b = document.createElement("div"); b.className = "badge " + fresh; b.textContent = fresh === "upd" ? "Updated" : "New"; frame.appendChild(b); }
   const star = document.createElement("img");
   star.className = "star" + (it.fav ? " on" : ""); star.width = 12; star.height = 12;
@@ -229,72 +307,201 @@ function tile(key) {
   frame.appendChild(star);
   t.appendChild(slot);
   const n = document.createElement("div"); n.className = "tname"; n.textContent = it.name || key; t.appendChild(n);
-  // Client only when results aren't grouped by client already.
-  const grouped = clientFilter === "all" && !String($("search").value || "").trim() && !typeFilter;
-  const meta = [grouped || L.clientById(clientFilter) ? "" : clientName(it.client), (it.types || [])[0], fmtDur(it.dur)].filter(Boolean).join(" · ");
   const m = document.createElement("div"); m.className = "tmeta"; m.textContent = meta; t.appendChild(m);
-  t.addEventListener("click", () => { selected = key; it.seen = true; for (const x of document.querySelectorAll(".tile.sel")) x.classList.remove("sel"); t.classList.add("sel"); renderDetail(); });
-  t.addEventListener("dblclick", () => addToTimeline(key));
-  t.title = it.name + (it.file && it.file.replace(/\.mogrt$/i, "") !== it.name ? `\n${it.file}` : "") + "\nDouble-click to add at the playhead";
-  return t;
+  t.addEventListener("click", (ev) => choose(key, ev));
+  t.addEventListener("dblclick", (ev) => { if (!ev.metaKey && !ev.ctrlKey && !ev.shiftKey) addToTimeline(key); });
+  t.addEventListener("mouseenter", () => flick(made, true));
+  t.addEventListener("mouseleave", () => flick(made, false));
+  t.title = it.name + (it.file && it.file.replace(/\.mogrt$/i, "") !== it.name ? `\n${it.file}` : "") + "\nDouble-click to add at the playhead. Cmd-click or Shift-click to choose several.";
+  tileCache.set(where + key, made);
+  return made;
+}
+function showImg(t, url) {
+  if (!url) return;
+  if (!t.img) {
+    t.img = document.createElement("img");
+    const ph = t.frame.querySelector(".ph");
+    if (ph) t.frame.replaceChild(t.img, ph); else t.frame.insertBefore(t.img, t.frame.firstChild);
+    placeImg(t.img, t.w, t.h, t.crop);
+  }
+  t.img.src = url;
+}
+// Reads previews that aren't loaded yet, a few at a time, top of the grid first.
+let loading = false;
+async function loadPreviews() {
+  if (loading) return;
+  loading = true;
+  try {
+    const failed = new Set();
+    for (;;) {
+      const want = order.filter((k) => lib.items[k] && lib.items[k].thumb && !thumbCache.has(lib.items[k].thumb) && !failed.has(lib.items[k].thumb)).slice(0, 6);
+      if (!want.length) break;
+      let zoomed = false;
+      await Promise.all(want.map(async (k) => {
+        const it = lib.items[k], before = it.crop, file = it.thumb;
+        const url = await thumbUrl(k);
+        if (!url) { failed.add(file); return; }
+        if (it.crop && before === undefined) zoomed = true;   // its shape on screen changes
+        else for (const w of ["", "recent:"]) { const t = tileCache.get(w + k); if (t && !t.img) showImg(t, url); }
+      }));
+      if (zoomed) render();
+    }
+  } finally { loading = false; }
+}
+// Hover: flick through the frames kept when the preview was made.
+let flicking = null;
+function flick(t, on) {
+  if (flicking) { clearInterval(flicking.timer); if (flicking.t.img) flicking.t.img.src = flicking.back; flicking = null; }
+  const it = lib.items[t.key];
+  if (!on || !it || !t.img || previewing || (it.frames || []).length < 2) return;
+  const me = flicking = { t, back: thumbCache.get(it.thumb), timer: null };
+  Promise.all(it.frames.map(frameUrl)).then((urls) => {
+    urls = urls.filter(Boolean);
+    if (flicking !== me || urls.length < 2) return;
+    let i = 0;
+    me.timer = setInterval(() => { i = (i + 1) % urls.length; t.img.src = urls[i]; }, 450);
+  });
 }
 
+// ---------- choosing ----------
+function markChosen() {
+  for (const t of tileCache.values()) t.el.classList.toggle("sel", picked.size ? picked.has(t.key) : t.key === selected);
+}
+function choose(key, ev) {
+  if (ev && (ev.metaKey || ev.ctrlKey || ev.shiftKey)) {
+    if (!picked.size && selected && order.includes(selected)) picked.add(selected);
+    if (ev.shiftKey && order.includes(selected)) {
+      const a = order.indexOf(selected), b = order.indexOf(key);
+      for (let i = Math.min(a, b); i <= Math.max(a, b); i++) picked.add(order[i]);
+    } else if (picked.has(key)) picked.delete(key); else picked.add(key);
+    if (picked.size === 1) { selected = [...picked][0]; picked.clear(); } else selected = key;
+  } else { picked.clear(); selected = key; }
+  if (lib.items[selected]) lib.items[selected].seen = true;
+  markChosen();
+  renderDetail();
+}
+function reveal(key) {
+  const t = tileCache.get(key), g = $("grid");
+  if (!t) return;
+  const top = t.el.offsetTop - g.offsetTop, h = t.el.offsetHeight;
+  if (top < g.scrollTop) g.scrollTop = Math.max(0, top - 8);
+  else if (top + h > g.scrollTop + g.clientHeight) g.scrollTop = top + h - g.clientHeight + 8;
+}
+// Search box: up/down move through the results, Enter adds, Esc clears.
+$("search").addEventListener("keydown", (e) => {
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    if (!order.length) return;
+    e.preventDefault();
+    const i = order.indexOf(selected);
+    choose(order[i < 0 ? 0 : Math.max(0, Math.min(order.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)))]);
+    reveal(selected);
+  } else if (e.key === "Enter") {
+    const k = order.includes(selected) ? selected : query() ? order[0] : "";
+    if (!k) return;
+    e.preventDefault();
+    choose(k);
+    addToTimeline(k);
+  } else if (e.key === "Escape" && query()) { $("search").value = ""; render(); }
+});
+
 // ---------- detail ----------
+function fillClients(sel, first, cur) {
+  sel.innerHTML = "";
+  const opt = (v, label) => { const o = document.createElement("option"); o.value = v; o.textContent = label; if (v === cur) o.selected = true; sel.appendChild(o); };
+  if (first) opt("__keep", first);
+  opt("", "Unsorted");
+  for (const c of [...lib.clients].sort((a, b) => a.name.localeCompare(b.name))) opt(c.id, c.name);
+  opt("__new", "New client…");
+}
+function fillTypes(sel, first, cur) {
+  sel.innerHTML = "";
+  const opt = (v, label) => { const o = document.createElement("option"); o.value = v; o.textContent = label; if (v === cur) o.selected = true; sel.appendChild(o); };
+  if (first) opt("__keep", first);
+  opt("", "No type");
+  for (const t of L.TYPE_NAMES) opt(t, t);
+}
 function renderDetail() {
-  const it = lib.items[selected];
-  $("detail").classList.toggle("on", !!it);
+  const it = lib.items[selected], many = picked.size > 1;
+  $("detail").classList.toggle("on", !!it || many);
+  $("detail").classList.toggle("many", many);
+  document.body.classList.toggle("choosing", !!it || many);
+  if (many) {
+    $("dName").textContent = `${picked.size} chosen`;
+    $("dMeta").textContent = "Move them all to a client, or give them a type.";
+    fillClients($("dClient"), "Move to client…", "__keep");
+    fillTypes($("dType"), "Set type…", "__keep");
+    $("dHide").textContent = [...picked].every((k) => lib.items[k].hidden) ? "Show" : "Hide";
+    $("dPic").style.display = "none";
+    return;
+  }
   if (!it) return;
   $("dName").textContent = it.name;
   const sh = L.shapeOf(it);
   $("dMeta").textContent = [sh.tag && it.w ? `${sh.tag} (${it.w}×${it.h})` : "", fmtDur(it.dur), it.app === "aefx" ? "After Effects" : it.app === "pr" ? "Premiere" : "", it.hidden ? "hidden" : ""].filter(Boolean).join(" · ");
-  const sel = $("dClient");
-  sel.innerHTML = "";
-  const opt = (v, label) => { const o = document.createElement("option"); o.value = v; o.textContent = label; if ((it.client || "") === v) o.selected = true; sel.appendChild(o); };
-  opt("", "Unsorted");
-  for (const c of [...lib.clients].sort((a, b) => a.name.localeCompare(b.name))) opt(c.id, c.name);
-  opt("__new", "New client…");
-  const ts = $("dType");
-  ts.innerHTML = "";
-  const cur = (it.types || [])[0] || "";
-  const topt = (v, label) => { const o = document.createElement("option"); o.value = v; o.textContent = label; if (v === cur) o.selected = true; ts.appendChild(o); };
-  topt("", "No type");
-  for (const t of L.TYPE_NAMES) topt(t, t);
+  fillClients($("dClient"), "", it.client || "");
+  fillTypes($("dType"), "", (it.types || [])[0] || "");
+  // The whole frame, at the template's real shape: the grid may be zoomed in.
+  const pic = $("dPic"), url = it.thumb && thumbCache.get(it.thumb);
+  pic.style.display = url ? "" : "none";
+  if (url) {
+    let h = 72, w = Math.round(72 * sh.ratio);
+    if (w > 104) { w = 104; h = Math.round(104 / sh.ratio); }
+    pic.width = w; pic.height = h; pic.style.width = w + "px"; pic.style.height = h + "px";
+    if (pic.src !== url) pic.src = url;
+  } else if (it.thumb) { const k = selected; thumbUrl(k).then((u) => { if (u && selected === k && !picked.size) renderDetail(); }); }
 }
+const chosen = () => (picked.size > 1 ? [...picked] : selected ? [selected] : []).filter((k) => lib.items[k]);
 $("dType").addEventListener("change", () => {
-  const it = lib.items[selected];
-  if (!it) return;
-  it.types = $("dType").value ? [$("dType").value] : [];
+  const v = $("dType").value, list = chosen();
+  if (v === "__keep" || !list.length) return;
+  for (const k of list) lib.items[k].types = v ? [v] : [];
   L.save();
   render();
+  if (list.length > 1) setStatus(`✓ ${list.length} templates set to ${v || "no type"}`, "ok");
 });
 
 $("dClient").addEventListener("change", async () => {
-  const it = lib.items[selected];
-  if (!it) return;
+  const list = chosen();
   let v = $("dClient").value;
+  if (v === "__keep" || !list.length) return;
+  const starts = [...new Set(list.map((k) => L.prefixOf(lib.items[k].name)))];
+  const prefix = starts.length === 1 ? starts[0] : "";
   if (v === "__new") {
-    const c = await editClient(null, L.prefixOf(it.name));
+    const c = await editClient(null, prefix);
     if (!c) { renderDetail(); return; }
     v = c.id;
   }
-  it.client = v;
+  for (const k of list) if (lib.items[k]) lib.items[k].client = v;
   // Learn the name start: if this client has none yet, templates starting the same way follow.
-  const c = L.clientById(v), p = L.prefixOf(it.name);
-  if (c && p && !(c.prefixes || []).length) c.prefixes = [p];
+  const c = L.clientById(v);
+  if (c && prefix && !(c.prefixes || []).length) c.prefixes = [prefix];
+  picked.clear();
   L.save();
   render();
+  if (list.length > 1) setStatus(`✓ ${list.length} templates moved to ${c ? c.name : "Unsorted"}`, "ok");
 });
-$("dClose").addEventListener("click", () => { selected = ""; render(); });
+$("dHide").addEventListener("click", () => {
+  const list = chosen(), hide = !list.every((k) => lib.items[k].hidden);
+  for (const k of list) { const it = lib.items[k]; it.hidden = hide; if (isCaption(it)) it.unhidden = !hide; }
+  picked.clear(); selected = "";
+  L.save();
+  render();
+  setStatus(`✓ ${list.length} templates ${hide ? "hidden" : "shown"}`, "ok");
+});
+$("dAll").addEventListener("click", () => { for (const k of order) picked.add(k); markChosen(); renderDetail(); });
+$("dClose").addEventListener("click", () => { selected = ""; picked.clear(); render(); });
 $("dAdd").addEventListener("click", () => selected && addToTimeline(selected));
 $("dUses").addEventListener("click", () => selected && offerSwap([selected], true));
 $("dMore").addEventListener("click", () => selected && openMore(selected));
 
 // ---------- actions ----------
 async function addToTimeline(key) {
-  if (busy) return;
+  if (blocked()) return;
   busy = true;
   try {
     const r = await P.addToTimeline(key);
+    lib.items[key].used = Date.now();
+    L.save();
     setStatus(`✓ Added ${lib.items[key].name} on V${r.track}`, "ok");
   } catch (e) { setStatus(e.message || String(e), "err"); }
   finally { busy = false; }
@@ -345,6 +552,7 @@ $("cliDel").addEventListener("click", () => $("cliDlg").close("del"));
 // More… for one template
 const sw = (el, on) => el.classList.toggle("on", !!on);
 async function openMore(key) {
+  if (blocked()) return;
   const it = lib.items[key];
   $("moreTitle").textContent = it.name;
   $("mName").value = it.name;
@@ -354,9 +562,10 @@ async function openMore(key) {
   $("mAt").value = String(it.thumbAt || 0);
   let r = null;
   try { r = await showDlg("moreDlg", 400, 640); } catch (e) {}
-  if (r === "redo") previews([key], true);
-  if (r === "remove") removeTemplate(key);
-  if (r === "replace") replaceVersion(key);
+  if (r === "redo") previews([selected], true);
+  // The name may have been changed in the pop-up, which changes the key.
+  if (r === "remove") removeTemplate(selected);
+  if (r === "replace") replaceVersion(selected);
 }
 $("mFav").addEventListener("click", () => { const it = lib.items[selected]; if (!it) return; it.fav = !it.fav; sw($("mFav"), it.fav); L.save(); render(); });
 $("mHide").addEventListener("click", () => {
@@ -379,7 +588,7 @@ async function doRename() {
     const newKey = await L.renameTemplate(key, name);
     selected = newKey;
     $("moreTitle").textContent = name;
-    $("mNameErr").textContent = "Renamed. Copies already in projects keep their old name.";
+    $("mNameErr").textContent = "Renamed. Copies already in projects keep their old name, and Update still finds them.";
     setStatus(`✓ Renamed to ${name}`, "ok");
     render();
   } catch (e) { $("mNameErr").textContent = e.message || String(e); }
@@ -413,14 +622,15 @@ async function askClash(existingKey, name) {
   $("clashText").textContent = `"${it.name || name}" is already in your templates. Replace it with this new version (it keeps its client and type), or keep both?`;
   let r = null;
   try { r = await showDlg("clashDlg", 440, 250); } catch (e) {}
-  return r;
+  // Closing the window (it answers "reasonCanceled") counts as Skip.
+  return r === "replace" || r === "keep" ? r : null;
 }
 $("clashReplace").addEventListener("click", () => $("clashDlg").close("replace"));
 $("clashKeep").addEventListener("click", () => $("clashDlg").close("keep"));
 $("clashSkip").addEventListener("click", () => $("clashDlg").close(null));
 
 async function addFiles() {
-  if (busy) return;
+  if (blocked()) return;
   let files = [];
   try { files = await storage.localFileSystem.getFileForOpening({ allowMultiple: true, types: ["mogrt"] }); } catch (e) { return; }
   if (!files) return;
@@ -443,6 +653,7 @@ async function addFiles() {
 $("addBtn").addEventListener("click", addFiles);
 
 async function replaceVersion(key) {
+  if (blocked()) return;
   let f = null;
   try { f = await storage.localFileSystem.getFileForOpening({ types: ["mogrt"] }); } catch (e) { return; }
   if (!f) return;
@@ -452,22 +663,30 @@ async function replaceVersion(key) {
 
 // ---------- previews ----------
 let previewing = false;
+let stopPreviews = false;
+const mins = (s) => (s < 50 ? `${Math.max(5, Math.ceil(s / 5) * 5)} seconds` : `${Math.max(1, Math.round(s / 60))} min`);
 async function previews(list, force) {
-  if (previewing || !list.length) return;
-  previewing = true;
-  const total = list.length;
+  if (previewing || busy || !list.length) return;
+  previewing = true; stopPreviews = false;
+  flick({}, false);
+  const total = list.length, began = Date.now();
   let n = 0;
-  showNotice(`Making previews… 0 of ${total}`, null, true);
+  const tell = () => {
+    const each = n ? (Date.now() - began) / n / 1000 : 0;
+    showNotice(`Making previews… ${n} of ${total}${n && n < total ? `, about ${mins(each * (total - n))} left` : ""}`, "", true, null, () => { stopPreviews = true; setStatus("Stopping after this one…"); });
+  };
+  tell();
   try {
     if (force) for (const k of list) { const it = lib.items[k]; if (it) it.thumbFor = 0; }
-    const made = await P.makePreviews(list, () => { n++; showNotice(`Making previews… ${n} of ${total}`, null, true); });
-    hideNotice();
-    setStatus(made === total ? `✓ ${made} preview${made === 1 ? "" : "s"} made` : `Made ${made} of ${total} previews. The rest didn't render.`, made === total ? "ok" : "err");
+    const made = await P.makePreviews(list, () => { n++; if (!stopPreviews) tell(); }, () => stopPreviews);
+    if (n) { prefs().previewSecs = Math.round((Date.now() - began) / n / 100) / 10; L.save(); }
+    if (stopPreviews) { for (const k of list) snoozed.add(k); setStatus(`Stopped. ${made} preview${made === 1 ? "" : "s"} made.`, "ok"); }
+    else setStatus(made === total ? `✓ ${made} preview${made === 1 ? "" : "s"} made` : `Made ${made} of ${total} previews. The rest didn't render.`, made === total ? "ok" : "err");
   } catch (e) {
-    hideNotice();
     setStatus(e.message || String(e), "err");
   } finally {
     previewing = false;
+    hideNotice();
     render();
     checkPending();
   }
@@ -483,32 +702,48 @@ function showNotice(text, yesLabel, working, onYes, onNo) {
   $("notice").classList.add("on");
   $("notice").classList.toggle("work", !!working);
   $("noticeYes").style.display = yesLabel ? "" : "none";
-  $("noticeNo").style.display = yesLabel ? "" : "none";
+  $("noticeNo").style.display = yesLabel || onNo ? "" : "none";
+  $("noticeNo").textContent = working ? "Stop" : "Later";
   $("noticeYes").textContent = yesLabel || "";
   noticeYes = onYes || null; noticeNo = onNo || null;
 }
 function hideNotice() { $("notice").classList.remove("on"); noticeYes = noticeNo = null; }
 $("noticeYes").addEventListener("click", () => { const f = noticeYes; hideNotice(); if (f) f(); });
-$("noticeNo").addEventListener("click", () => { const f = noticeNo; hideNotice(); if (f) f(); });
+$("noticeNo").addEventListener("click", () => { const f = noticeNo; if (!previewing) hideNotice(); if (f) f(); });
 
 let snoozed = new Set();
 async function hasProject() { try { return !!(await require("premierepro").Project.getActiveProject()); } catch (e) { return false; } }
+// Nothing starts on its own: new versions and missing previews wait in the notice bar.
+const newVersions = new Set();
 async function checkPending() {
-  if (previewing || $("notice").classList.contains("on")) return;
-  const need = needPreview().filter((k) => !snoozed.has(k));
-  if (!need.length) return;
+  if (previewing || busy || $("notice").classList.contains("on")) return;
   if (!(await hasProject())) return;
-  // A few new or updated ones: just do it. A big first batch: ask, because it takes a minute.
-  if (need.length <= 3 && lib.prefs.autoPreviews !== false) { previews(need); return; }
-  showNotice(`${need.length} templates need a preview. Premiere renders a frame of each, about a second each.`, "Make previews", false,
+  if (newVersions.size) {
+    const list = [...newVersions].filter((k) => lib.items[k]);
+    newVersions.clear();
+    let uses = [];
+    try { uses = await P.findUses(list); } catch (e) {}
+    if (uses.length && !previewing && !$("notice").classList.contains("on")) {
+      const names = [...new Set(uses.map((u) => lib.items[u.key].name))];
+      showNotice(`${names.length === 1 ? names[0] + " has" : names.length + " templates have"} a new version. This project uses ${uses.length} cop${uses.length === 1 ? "y" : "ies"} of the old one.`, "Review", false,
+        async () => { await offerSwap(list, false); checkPending(); }, () => checkPending());
+      return;
+    }
+  }
+  const need = needPreview().filter((k) => !snoozed.has(k));
+  if (!need.length || $("notice").classList.contains("on")) return;
+  const secs = (prefs().previewSecs || 4) * need.length;
+  showNotice(`${need.length} template${need.length === 1 ? " needs" : "s need"} a preview: about ${mins(secs)}. Premiere is busy while it renders them.`, "Make previews", false,
     () => previews(need), () => need.forEach((k) => snoozed.add(k)));
 }
 
 // ---------- new versions → timeline ----------
 async function offerSwap(list, manual) {
-  if (busy) return;
+  if (blocked()) return;
   let uses = [];
-  try { uses = await P.findUses(list, false); } catch (e) { if (manual) setStatus(e.message || String(e), "err"); return; }
+  if (manual) setStatus("Looking through this project…");
+  try { uses = await P.findUses(list); } catch (e) { if (manual) setStatus(e.message || String(e), "err"); return; }
+  if (manual) setStatus("");
   if (!uses.length) { if (manual) setStatus("Not used in this project.", "ok"); return; }
   const names = [...new Set(uses.map((u) => lib.items[u.key].name))];
   $("usesTitle").textContent = names.length === 1 ? `Update ${names[0]}?` : `Update ${names.length} templates?`;
@@ -520,7 +755,7 @@ async function offerSwap(list, manual) {
   for (const [s, n] of bySeq) { const d = document.createElement("div"); d.textContent = `${s}${n > 1 ? ` (${n})` : ""}`; box.appendChild(d); }
   let r = null;
   try { r = await showDlg("usesDlg", 440, 460); } catch (e) {}
-  if (r !== "go") return;
+  if (r !== "go" || blocked()) return;
   busy = true;
   let n = 0;
   setStatus(`Updating 0 of ${uses.length}…`);
@@ -529,8 +764,13 @@ async function offerSwap(list, manual) {
     const extra = [];
     if (sum.animated) extra.push(`${sum.animated} keyframed setting${sum.animated === 1 ? "" : "s"} left at the new defaults`);
     if (sum.skipped) extra.push(`${sum.skipped} setting${sum.skipped === 1 ? "" : "s"} couldn't be copied`);
-    if (sum.failed) extra.push(`${sum.failed} didn't swap`);
-    setStatus(`✓ Updated ${sum.done}${extra.length ? ` (${extra.join("; ")})` : ""}`, sum.failed ? "err" : "ok");
+    const fx = [...new Set(sum.effects)];
+    if (fx.length) extra.push(`${fx.join(", ")} couldn't be copied`);
+    if (sum.trimmed) extra.push(`${sum.trimmed} had a trimmed start and now play${sum.trimmed === 1 ? "s" : ""} from the beginning`);
+    if (sum.moved) extra.push(`${sum.moved} left on a track above`);
+    if (sum.failed) extra.push(`${sum.failed} couldn't be swapped, so the old version is still there`);
+    // Anything worth reading stays up; a clean result clears itself.
+    setStatus(`${sum.done ? `✓ Updated ${sum.done}` : "Nothing updated"}${extra.length ? ` (${extra.join("; ")})` : ""}`, sum.failed ? "err" : extra.length ? "note" : "ok");
   } catch (e) { setStatus(e.message || String(e), "err"); }
   finally { busy = false; }
 }
@@ -538,26 +778,54 @@ $("usesYes").addEventListener("click", () => $("usesDlg").close("go"));
 $("usesNo").addEventListener("click", () => $("usesDlg").close(null));
 
 // ---------- watching the folder ----------
+let lastChange = Date.now(), lastScan = 0;
 async function refresh(fromAction) {
   let ch = { added: [], updated: [], removed: [] };
-  try { ch = await L.scan(); } catch (e) { setStatus(e.message || String(e), "err"); }
+  try { ch = await L.scan(); } catch (e) { if (fromAction) setStatus(e.message || String(e), "err"); }
+  lastScan = Date.now();
   if (ch.removed.includes(selected)) selected = "";
-  if (ch.added.length || ch.updated.length || ch.removed.length || fromAction) render();
-  if (ch.updated.length) {
-    // Updated templates: make their previews, then offer to swap them into the project.
-    const upd = ch.updated.slice();
-    const doSwap = async () => { if (await hasProject()) offerSwap(upd, false); };
-    if (await hasProject()) { await previews(upd.filter((k) => visible(lib.items[k]))); }
-    doSwap();
-    return;
+  const changed = ch.added.length || ch.updated.length || ch.removed.length;
+  if (changed) {
+    lastChange = Date.now();
+    for (const [w, t] of [...tileCache]) if (!lib.items[t.key]) tileCache.delete(w);
   }
+  if (fromAction) lastChange = Date.now();   // a file just added is picked up a few seconds later
+  if (changed || fromAction) render();
+  for (const k of ch.updated) if (visible(lib.items[k])) { newVersions.add(k); snoozed.delete(k); }
+  await followProject();
+  if (newVersions.size && !previewing && !busy && $("notice").classList.contains("on")) hideNotice();   // new versions come first
   checkPending();
+}
+// Often just after something changed, slowly when nothing is, and straight away when the mouse
+// comes back to the panel (say, after exporting from After Effects).
+function tick(force) {
+  if (!ready || busy || previewing || dialogs) return;
+  const every = Date.now() - lastChange < 60000 ? 4000 : 20000;
+  if (Date.now() - lastScan >= (force ? 3000 : every)) refresh(false);
+}
+
+// Opens on the client whose name (or name start) is in the project's name, else the last one used.
+let projectSeen = null;
+async function followProject() {
+  let name = "";
+  try { const p = await require("premierepro").Project.getActiveProject(); name = p ? String(p.name || p.path || "") : ""; } catch (e) {}
+  if (name === projectSeen) return;
+  const first = projectSeen === null;
+  projectSeen = name;
+  const has = (id) => id === "all" || keys().some((k) => visible(lib.items[k]) && (id === "fav" ? lib.items[k].fav : id === "none" ? !L.clientById(lib.items[k].client) : lib.items[k].client === id));
+  const flat = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const words = ` ${flat(name.replace(/^.*[\/\\]/, "").replace(/\.prproj$/i, ""))} `;
+  const match = name && lib.clients.filter((c) => has(c.id)).find((c) => [c.name, ...(c.prefixes || [])].some((s) => flat(s) && words.includes(` ${flat(s)} `)));
+  const want = match ? match.id : first && has(prefs().lastClient) ? prefs().lastClient : "";
+  if (want && want !== clientFilter && !query()) { clientFilter = want; picked.clear(); render(); }
 }
 
 // ---------- settings ----------
 async function openSettings() {
+  if (!ready) return;
   sw($("sCaps"), prefs().showCaptions);
   sw($("sHidden"), prefs().showHidden);
+  sw($("sZoom"), prefs().zoom !== false);
   $("sPath").textContent = L.rootPath;
   const box = $("sClients");
   box.innerHTML = "";
@@ -585,6 +853,7 @@ async function openSettings() {
 $("logoBtn").addEventListener("click", openSettings);
 $("sCaps").addEventListener("click", () => { prefs().showCaptions = !prefs().showCaptions; sw($("sCaps"), prefs().showCaptions); L.save(); render(); });
 $("sHidden").addEventListener("click", () => { prefs().showHidden = !prefs().showHidden; sw($("sHidden"), prefs().showHidden); L.save(); render(); });
+$("sZoom").addEventListener("click", () => { prefs().zoom = prefs().zoom === false; sw($("sZoom"), prefs().zoom); L.save(); render(); });
 $("sNewClient").addEventListener("click", () => $("setDlg").close("newClient"));
 $("sRedoAll").addEventListener("click", () => $("setDlg").close("redoAll"));
 $("sInstall").addEventListener("click", () => $("setDlg").close("update"));
@@ -666,22 +935,50 @@ for (const d of document.querySelectorAll("#sizeSeg div")) {
   d.addEventListener("click", () => { lib.prefs.size = d.getAttribute("data-s"); L.save(); applySize(); render(); });
 }
 
+// ---------- panel size ----------
+let shape = "";
+function fit() {
+  const h = window.innerHeight || document.body.clientHeight || 700, c = colsNow(), narrow = (window.innerWidth || document.body.clientWidth || 360) < 300;
+  const now = `${h < 430}|${narrow}|${c.n}|${c.w}`;
+  if (now === shape) return;
+  shape = now;
+  document.body.classList.toggle("short", h < 430);
+  document.body.classList.toggle("narrow", narrow);
+  render();
+}
+window.addEventListener("resize", fit);
+
 // ---------- start ----------
-$("search").addEventListener("input", () => render());
-(async () => {
+$("search").addEventListener("input", () => { picked.clear(); render(); });
+document.body.addEventListener("mouseenter", () => { fit(); tick(true); });
+// If the saved clients and favourites can't be read, the panel waits and tries again rather than
+// starting empty and saving over them.
+async function start() {
   try {
     await L.templatesFolder();
     await L.load();
-    if (lib.prefs.showCaptions === undefined) lib.prefs.showCaptions = false;
-  } catch (e) { setStatus(e.message || String(e), "err"); }
+  } catch (e) {
+    $("grid").innerHTML = "";
+    const d = document.createElement("div");
+    d.className = "empty";
+    d.textContent = `${e.message || e} Trying again…`;
+    $("grid").appendChild(d);
+    setTimeout(start, 5000);
+    return;
+  }
+  if (lib.prefs.showCaptions === undefined) lib.prefs.showCaptions = false;
   applySize();
   // 1.0.2: previews made before the Media Offline check (JPEGs) are remade once.
   for (const it of Object.values(lib.items)) if (it.thumb && /\.jpg$/i.test(it.thumb) && !it.pngRedo) { it.thumbFor = 0; it.previewTried = 0; it.pngRedo = true; }
   // First run: everything already in the folder is not "New".
   const firstRun = !keys().length;
+  // What was here last time shows straight away; the folder is checked after.
+  if (!firstRun) { ready = true; await followProject(); render(); }
+  ready = true;
+  fit();
   await refresh(true);
   if (firstRun && keys().length) { for (const k of keys()) lib.items[k].seen = true; L.save(); render(); }
-  if (UPDATE_URL) setTimeout(checkForUpdate, 1500);
-  // Light polling, so templates exported from After Effects show up on their own.
-  setInterval(() => { if (!busy && !previewing) refresh(false); }, 4000);
-})();
+  if (UPDATE_URL) { setTimeout(checkForUpdate, 1500); setInterval(checkForUpdate, 6 * 3600 * 1000); }
+  setInterval(() => { fit(); tick(false); }, 2000);
+}
+start();
